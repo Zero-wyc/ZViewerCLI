@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -86,6 +87,9 @@ var proxyHTTPClient = &http.Client{
 		// 必须显式赋值：Transport.Proxy 为 nil 表示「不走代理」，
 		// 不是「读环境变量」。见 netproxy.go 的说明。
 		Proxy: proxyFunc(),
+		// Twitch 域名走 DoH：直连时系统 DNS 一旦污染 *.ttvnw.net，
+		// 代理会连到错误地址静默超时
+		DialContext: twitchDoHDialContext(&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}),
 	},
 	CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
 		nextReq.Header.Set("User-Agent", userAgent)
@@ -120,6 +124,7 @@ var liveProxyClient = &http.Client{
 		// 这里只靠 TCP 自身的超时兜底。
 		ResponseHeaderTimeout: 20 * time.Second,
 		Proxy:                 proxyFunc(),
+		DialContext:           twitchDoHDialContext(&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}),
 	},
 	CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
 		nextReq.Header.Set("User-Agent", userAgent)
@@ -687,12 +692,12 @@ func (a *Agent) handleResolve(w http.ResponseWriter, r *http.Request) {
 	logf("[resolve] 收到解析请求 bvid=%s epId=%s cid=%d qn=%d preferMp4=%v forceDash=%v", bvid, epIdRaw, cid, qn, preferMp4, forceDash)
 
 	result, err := ResolveBilibiliVideo(ResolveOptions{
-		Url:          targetUrl,
-		Cookie:       cookie,
-		Qn:           qn,
-		PreferMp4:    preferMp4,
-		ForceDash:    forceDash,
-		Cid:          cid,
+		Url:       targetUrl,
+		Cookie:    cookie,
+		Qn:        qn,
+		PreferMp4: preferMp4,
+		ForceDash: forceDash,
+		Cid:       cid,
 		// CLI 使用本地代理播放，实际视频流由用户本机浏览器→CLI 拉取，
 		// 无需校验 B站 CDN 可达性，避免本地网络差异导致错误降级为 MP4。
 		SkipCdnCheck: true,
@@ -905,6 +910,24 @@ func (a *Agent) doProxyRequest(w http.ResponseWriter, r *http.Request, target st
 		if v := res.Header.Get(key); v != "" {
 			w.Header().Set(key, v)
 		}
+	}
+
+	// Twitch 清单改写：把子清单、分片与密钥地址换成本机代理地址。
+	//
+	// CLI 线路原本只代理主清单，子清单与分片由浏览器直连；那样浏览器仍要用
+	// 本机 DNS 解析 *.ttvnw.net，一旦被污染整条线路就失效。改写后浏览器只连
+	// 127.0.0.1，解析与连接全部由 CLI 用 DoH 完成。
+	if targetURL != nil && isTwitchHost(targetURL.Hostname()) &&
+		strings.Contains(strings.ToLower(upstreamContentType), "mpegurl") {
+		body, readErr := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+		if readErr != nil {
+			return nil, readErr
+		}
+		// 改写会改变正文长度，上游的 Content-Length 不能再透传
+		w.Header().Del("Content-Length")
+		w.WriteHeader(res.StatusCode)
+		_, _ = io.WriteString(w, a.rewriteTwitchPlaylist(string(body), targetURL))
+		return res, nil
 	}
 
 	w.WriteHeader(res.StatusCode)

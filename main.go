@@ -84,6 +84,9 @@ func main() {
 
 	proxyURL := agent.proxyURL()
 	logf("本地代理已启动: %s", proxyURL)
+	// 出站方式必须打出来：用户反馈「网页能打开、播放器拉不到流」时，
+	// 第一件事就是确认 CLI 有没有跟随系统代理（见 netproxy.go）。
+	logf("出站方式: %s", describeProxy())
 
 	if setupMode {
 		u := fmt.Sprintf("http://127.0.0.1:%d", port)

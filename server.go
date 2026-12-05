@@ -29,7 +29,41 @@ const proxyUpstreamTimeoutMs = 60_000
 const (
 	vodReferer  = "https://www.bilibili.com"
 	liveReferer = "https://live.bilibili.com"
+	// twitchReferer 是 Twitch 校验口径。实测 usher 主清单不校验 Referer，
+	// 但子清单（*.playlist.ttvnw.net）会校验：带上 B站 Referer 直接 403。
+	twitchReferer = "https://www.twitch.tv"
 )
+
+// isTwitchHost 判断是否 Twitch 域名。
+//
+// ttvnw.net 是它的 CDN（usher / playlist / 分片），jtvnw.net 是静态资源，
+// 三套域名的校验口径一致，必须一起认。
+func isTwitchHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
+	}
+	for _, domain := range []string{"twitch.tv", "ttvnw.net", "jtvnw.net"} {
+		if h == domain || strings.HasSuffix(h, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
+// refererForURL 按目标域名决定 Referer/Origin。
+//
+// 之前是无条件注入 B站 Referer：Twitch 的清单与分片会把这种请求当成
+// 盗链直接 403，而 B站 请求又必须带自己的域——所以只能按 host 分流。
+func refererForURL(u *url.URL, live bool) string {
+	if u != nil && isTwitchHost(u.Hostname()) {
+		return twitchReferer
+	}
+	if live {
+		return liveReferer
+	}
+	return vodReferer
+}
 
 // proxyPassThroughHeaders 需要透传给客户端的上游响应头（与 backend http-proxy.ts 对齐）。
 var proxyPassThroughHeaders = []string{
@@ -49,12 +83,17 @@ var proxyHTTPClient = &http.Client{
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 20,
 		IdleConnTimeout:     90 * time.Second,
+		// 必须显式赋值：Transport.Proxy 为 nil 表示「不走代理」，
+		// 不是「读环境变量」。见 netproxy.go 的说明。
+		Proxy: proxyFunc(),
 	},
 	CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
 		nextReq.Header.Set("User-Agent", userAgent)
 		nextReq.Header.Set("Accept", "*/*")
-		nextReq.Header.Set("Referer", vodReferer)
-		nextReq.Header.Set("Origin", vodReferer)
+		// 重定向后的目标可能换了域（usher → 子清单 → 分片），必须按新 URL 重新判定
+		referer := refererForURL(nextReq.URL, false)
+		nextReq.Header.Set("Referer", referer)
+		nextReq.Header.Set("Origin", referer)
 		if len(via) > 0 {
 			if rng := via[len(via)-1].Header.Get("Range"); rng != "" {
 				nextReq.Header.Set("Range", rng)
@@ -80,12 +119,14 @@ var liveProxyClient = &http.Client{
 		// 直播不能有「响应头超时」：某些边缘节点要等首个 GOP 才回头；
 		// 这里只靠 TCP 自身的超时兜底。
 		ResponseHeaderTimeout: 20 * time.Second,
+		Proxy:                 proxyFunc(),
 	},
 	CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
 		nextReq.Header.Set("User-Agent", userAgent)
 		nextReq.Header.Set("Accept", "*/*")
-		nextReq.Header.Set("Referer", liveReferer)
-		nextReq.Header.Set("Origin", liveReferer)
+		referer := refererForURL(nextReq.URL, true)
+		nextReq.Header.Set("Referer", referer)
+		nextReq.Header.Set("Origin", referer)
 		if len(via) >= 10 {
 			return http.ErrUseLastResponse
 		}
@@ -797,12 +838,12 @@ func (a *Agent) doProxyRequest(w http.ResponseWriter, r *http.Request, target st
 		return nil, err
 	}
 
-	// 上游请求头：与 backend http-proxy.ts 对齐，注入 B站 Referer/Origin 防盗链。
-	// 直播与点播的 Referer 不同域（live. / www.），用错会被 CDN 判 403。
-	referer := vodReferer
+	// 上游请求头：Referer/Origin 按目标域名分流（Twitch 与 B站 口径不同）。
+	// 直播与点播的 B站 Referer 不同域（live. / www.），用错会被 CDN 判 403。
+	targetURL, _ := url.Parse(target)
+	referer := refererForURL(targetURL, live)
 	client := proxyHTTPClient
 	if live {
-		referer = liveReferer
 		client = liveProxyClient
 	}
 	req.Header.Set("User-Agent", userAgent)
@@ -820,19 +861,37 @@ func (a *Agent) doProxyRequest(w http.ResponseWriter, r *http.Request, target st
 	defer res.Body.Close()
 
 	// 上游非 2xx 时透传状态码，让客户端（dash.js / video 标签）自行处理。
+	// 同时透传 Content-Type 与响应体：Twitch 未开播是 404 + JSON
+	// （{"error":"Can not find channel"}），丢掉 body 后前端只能看到空 404，
+	// 用户完全不知道是「频道没开播」还是「代理坏了」。
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if ct := res.Header.Get("Content-Type"); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
 		w.WriteHeader(res.StatusCode)
+		_, _ = io.Copy(w, res.Body)
 		return res, nil
 	}
 
 	// Content-Type 纠正：B站 CDN 偶发返回 application/json（实际是视频数据），
 	// 使用兜底类型避免 MSE 引擎因类型不匹配拒绝处理。直播流同理兜底 video/x-flv。
+	//
+	// Twitch 例外：它的 application/json 就是真的错误（未开播时 usher 返回
+	// {"error":"Can not find channel"}），改写会把可读错误变成「清单解析失败」。
+	// 这类域名的上游类型一律信任。
 	upstreamContentType := res.Header.Get("Content-Type")
 	defaultContentType := "video/mp4"
-	if live {
+	trustUpstreamType := targetURL != nil && isTwitchHost(targetURL.Hostname())
+	if trustUpstreamType {
+		defaultContentType = "application/octet-stream"
+		if strings.Contains(strings.ToLower(targetURL.Path), ".m3u8") {
+			defaultContentType = "application/vnd.apple.mpegurl"
+		}
+	} else if live {
 		defaultContentType = "video/x-flv"
 	}
-	if upstreamContentType != "" &&
+	if !trustUpstreamType &&
+		upstreamContentType != "" &&
 		strings.Contains(strings.ToLower(upstreamContentType), "application/json") &&
 		!strings.Contains(strings.ToLower(defaultContentType), "json") {
 		w.Header().Set("Content-Type", defaultContentType)

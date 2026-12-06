@@ -97,9 +97,11 @@ var proxyHTTPClient = &http.Client{
 		// 必须显式赋值：Transport.Proxy 为 nil 表示「不走代理」，
 		// 不是「读环境变量」。见 netproxy.go 的说明。
 		Proxy: proxyFunc(),
-		// Twitch 域名走 DoH：直连时系统 DNS 一旦污染 *.ttvnw.net，
-		// 代理会连到错误地址静默超时
-		DialContext: twitchDoHDialContext(&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}),
+		// Twitch 媒体域名走 DoH + 多地址重试：直连时系统 DNS 一旦污染
+		// *.ttvnw.net 或往期直播的 CloudFront distribution，代理会连到
+		// 错误地址静默超时；部分边缘 IP 还会在 TLS 阶段被 RST，所以拨号
+		// 放在 DialTLSContext 里，握手成功才算连上（见 doh.go）
+		DialTLSContext: twitchCDNDialTLSContext(&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}),
 	},
 	CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
 		nextReq.Header.Set("User-Agent", userAgent)
@@ -134,7 +136,7 @@ var liveProxyClient = &http.Client{
 		// 这里只靠 TCP 自身的超时兜底。
 		ResponseHeaderTimeout: 20 * time.Second,
 		Proxy:                 proxyFunc(),
-		DialContext:           twitchDoHDialContext(&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}),
+		DialTLSContext:        twitchCDNDialTLSContext(&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}),
 	},
 	CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
 		nextReq.Header.Set("User-Agent", userAgent)
@@ -1044,7 +1046,11 @@ func (a *Agent) doProxyRequest(w http.ResponseWriter, r *http.Request, target st
 	// CLI 线路原本只代理主清单，子清单与分片由浏览器直连；那样浏览器仍要用
 	// 本机 DNS 解析 *.ttvnw.net，一旦被污染整条线路就失效。改写后浏览器只连
 	// 127.0.0.1，解析与连接全部由 CLI 用 DoH 完成。
-	if targetURL != nil && isTwitchHost(targetURL.Hostname()) &&
+	//
+	// 判定用 isTwitchCDN 而不是 isTwitchHost：往期直播的子清单与分片落在
+	// Twitch 的 CloudFront distribution 上（twitch.tv 后缀之外），只看自有
+	// 域名会把它们漏掉，浏览器又会拿着裸 CDN 地址去直连。
+	if targetURL != nil && isTwitchCDN(targetURL.Hostname()) &&
 		strings.Contains(strings.ToLower(upstreamContentType), "mpegurl") {
 		body, readErr := io.ReadAll(io.LimitReader(res.Body, 8<<20))
 		if readErr != nil {
@@ -1052,6 +1058,9 @@ func (a *Agent) doProxyRequest(w http.ResponseWriter, r *http.Request, target st
 		}
 		// 改写会改变正文长度，上游的 Content-Length 不能再透传
 		w.Header().Del("Content-Length")
+		// 清单里的绝对地址一定就是这条流的真实分片主机，顺手登记，
+		// 后续子清单与分片请求才能命中 DoH 路径
+		rememberPlaylistCDNHosts(string(body), targetURL)
 		w.WriteHeader(res.StatusCode)
 		_, _ = io.WriteString(w, a.rewriteTwitchPlaylist(string(body), targetURL))
 		return res, nil

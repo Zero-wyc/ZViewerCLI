@@ -37,10 +37,11 @@ func gqlFront(t *testing.T, payload string) []byte {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	ip, err := resolveTwitchHost(ctx, gqlAddrHost)
-	if err != nil {
+	ips, err := resolveCDNAll(ctx, gqlAddrHost)
+	if err != nil || len(ips) == 0 {
 		t.Fatalf("DoH 解析 %s 失败: %v", gqlAddrHost, err)
 	}
+	ip := ips[0]
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(ip, "443"), &tls.Config{
 		ServerName:         gqlFrontSNI,

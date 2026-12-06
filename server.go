@@ -3,6 +3,7 @@ package main
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -65,6 +66,15 @@ func refererForURL(u *url.URL, live bool) string {
 	}
 	return vodReferer
 }
+
+// /candidates 的入参约束：候选表只是失败换节点用的辅助数据，
+// 上限压得比较紧，避免一个畸形请求把内存撑大。
+const (
+	maxCandidatesPerTrack    = 16
+	maxBackupUrlCacheEntries = 256
+	candidateMaxBodyBytes    = 64 << 10
+	candidateMaxURLLength    = 2048
+)
 
 // proxyPassThroughHeaders 需要透传给客户端的上游响应头（与 backend http-proxy.ts 对齐）。
 var proxyPassThroughHeaders = []string{
@@ -170,6 +180,15 @@ func (a *Agent) setBackupUrls(primaryUrl string, candidates []string) {
 	}
 	a.backupUrlCacheMu.Lock()
 	defer a.backupUrlCacheMu.Unlock()
+	// 近似淘汰：缓存只用于失败换节点，丢一条最多多一次 502 直连，
+	// 不值得为它维护完整 LRU 链表。map 遍历顺序随机，删掉任意一条即可
+	// 阻止缓存无界增长（长时间播放不同视频时会持续写入）。
+	if len(a.backupUrlCache) >= maxBackupUrlCacheEntries {
+		for key := range a.backupUrlCache {
+			delete(a.backupUrlCache, key)
+			break
+		}
+	}
 	a.backupUrlCache[primaryUrl] = candidates
 }
 
@@ -371,6 +390,7 @@ func (a *Agent) setupServer() *http.ServeMux {
 	mux.HandleFunc("/api/dash-mpd", a.handleDashMpd)
 	mux.HandleFunc("/resolve", a.handleResolve)
 	mux.HandleFunc("/proxy", a.handleProxy)
+	mux.HandleFunc("/candidates", a.handleCandidates)
 
 	return mux
 }
@@ -429,6 +449,8 @@ func (a *Agent) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		a.setConfig(cfg)
 		_ = saveResolveSource(cfg.ResolveSource)
+		// 连接信息落盘：重启后自动回填并自动连接（房主直链模式重启不再失联）。
+		_ = saveConnectionConfig(cfg)
 
 		if cfg.Cookie != "" {
 			validation, err := validateCookie(cfg.Cookie)
@@ -551,6 +573,8 @@ func (a *Agent) handleConnect(w http.ResponseWriter, r *http.Request) {
 		ResolveSource: source,
 	})
 	_ = saveResolveSource(source)
+	// 连接信息落盘：重启后自动回填并自动连接（房主直链模式重启不再失联）。
+	_ = saveConnectionConfig(a.state.Config)
 
 	if err := a.doConnect(); err != nil {
 		a.state.SetLastError(err.Error())
@@ -691,16 +715,21 @@ func (a *Agent) handleResolve(w http.ResponseWriter, r *http.Request) {
 
 	logf("[resolve] 收到解析请求 bvid=%s epId=%s cid=%d qn=%d preferMp4=%v forceDash=%v", bvid, epIdRaw, cid, qn, preferMp4, forceDash)
 
+	// 默认做本地 CDN 探测：CLI 与浏览器在同一台机器，只有本地探测才代表
+	// 用户网络；服务器侧探测的是机房出口，结论经常相反。
+	// 探测失败不阻断播放（resolver 会按非 mcdn 优先回退），但也绝不能回到
+	// 「直接跳过」——跳过会把 mcdn P2P 死链原样交给播放器，表现为点开 502。
+	// skipCdnCheck=1 仅保留给排障。
+	skipCdnCheck := q.Get("skipCdnCheck") == "1" || q.Get("skipCdnCheck") == "true"
+
 	result, err := ResolveBilibiliVideo(ResolveOptions{
-		Url:       targetUrl,
-		Cookie:    cookie,
-		Qn:        qn,
-		PreferMp4: preferMp4,
-		ForceDash: forceDash,
-		Cid:       cid,
-		// CLI 使用本地代理播放，实际视频流由用户本机浏览器→CLI 拉取，
-		// 无需校验 B站 CDN 可达性，避免本地网络差异导致错误降级为 MP4。
-		SkipCdnCheck: true,
+		Url:          targetUrl,
+		Cookie:       cookie,
+		Qn:           qn,
+		PreferMp4:    preferMp4,
+		ForceDash:    forceDash,
+		Cid:          cid,
+		SkipCdnCheck: skipCdnCheck,
 	})
 	if err != nil {
 		logf("解析失败: %v", err)
@@ -775,6 +804,74 @@ func (a *Agent) handleResolve(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+// candidateItem 是一条主 URL 与它的回退候选（同一轨道上的不同 CDN 节点）。
+type candidateItem struct {
+	PrimaryUrl string   `json:"primaryUrl"`
+	BackupUrls []string `json:"backupUrls"`
+}
+
+// isProxyableMediaUrl 校验候选地址：只接受 http/https 且长度合理。
+func isProxyableMediaUrl(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > candidateMaxURLLength {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return false
+	}
+	return parsed.Host != ""
+}
+
+// handleCandidates 登记「主 URL → 候选 URL 列表」，供 /proxy 失败换节点。
+//
+// 房主直链模式（服务端解析 + 本地代理拉流）下，客户端只知道一个媒体地址，
+// 候选表不会被 /resolve 写入——某个 CDN 节点回 5xx 时 /proxy 没有节点可换，
+// 一个分段 502 就会让整段视频黑屏。前端解析成功后把服务端下发的候选 POST
+// 到这里，换节点的能力才真正闭环。
+func (a *Agent) handleCandidates(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		jsonResponse(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "message": "只支持 POST"})
+		return
+	}
+	var payload struct {
+		Items []candidateItem `json:"items"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, candidateMaxBodyBytes)).Decode(&payload); err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"success": false, "message": "请求体解析失败"})
+		return
+	}
+
+	registered := 0
+	for _, item := range payload.Items {
+		primary := strings.TrimSpace(item.PrimaryUrl)
+		if !isProxyableMediaUrl(primary) {
+			continue
+		}
+		cleaned := make([]string, 0, len(item.BackupUrls))
+		for _, backup := range item.BackupUrls {
+			if !isProxyableMediaUrl(backup) {
+				continue
+			}
+			cleaned = append(cleaned, strings.TrimSpace(backup))
+			if len(cleaned) >= maxCandidatesPerTrack {
+				break
+			}
+		}
+		if len(cleaned) == 0 {
+			continue
+		}
+		a.setBackupUrls(primary, cleaned)
+		registered++
+	}
+	logf("[candidates] 登记候选表 %d/%d 条", registered, len(payload.Items))
+	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "registered": registered})
+}
+
 func (a *Agent) handleProxy(w http.ResponseWriter, r *http.Request) {
 	target := r.URL.Query().Get("url")
 	if target == "" {
@@ -796,16 +893,24 @@ func (a *Agent) handleProxy(w http.ResponseWriter, r *http.Request) {
 	logf("[proxy] 收到代理请求，共 %d 个候选 URL（live=%v）", len(candidates), live)
 
 	var lastErr error
+	// lastStatus 记录最后一个候选的 5xx：全部候选都 5xx 时透传它，
+	// 比笼统的 502 更能说明上游真实状态。
+	lastStatus := 0
 	for i, candidate := range candidates {
 		res, err := a.doProxyRequest(w, r, candidate, live)
 		if err != nil {
 			lastErr = err
+			var statusErr *proxyStatusError
+			if errors.As(err, &statusErr) {
+				lastStatus = statusErr.code
+			}
 			// 客户端已断开时不继续尝试，直接返回
 			if r.Context().Err() != nil {
 				return
 			}
-			// 连接类错误（拒绝连接、超时、DNS 失败）时尝试下一个 CDN；
-			// HTTP 4xx/5xx 状态码不在这里返回 err，因此会走成功分支透传状态码。
+			// 连接类错误（拒绝连接、超时、DNS 失败）与上游 5xx 都换下一个
+			// CDN 重试。这条是 mcdn 502 的正解：mcdn 回源失败时 upos 往往正常，
+			// 一个分段 502 不该让整段视频黑屏。
 			logf("[proxy] 候选 %d/%d 失败: %v", i+1, len(candidates), err)
 			if i < len(candidates)-1 {
 				continue
@@ -824,12 +929,28 @@ func (a *Agent) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if r.Context().Err() != nil {
 		return
 	}
+	if lastStatus != 0 {
+		logf("[proxy] 所有候选均失败，透传上游状态码 %d", lastStatus)
+		http.Error(w, fmt.Sprintf(`{"error":%q}`, "所有 CDN 候选均不可用"), lastStatus)
+		return
+	}
 	if lastErr != nil {
 		logf("[proxy] 所有候选均失败 (%d 个): %v", len(candidates), lastErr)
 		http.Error(w, fmt.Sprintf(`{"error":%q}`, lastErr.Error()), http.StatusBadGateway)
 		return
 	}
 	http.Error(w, `{"error":"代理请求失败"}`, http.StatusBadGateway)
+}
+
+// proxyStatusError 表示上游返回了 5xx：属于「换下一个候选可能就好了」的失败，
+// 因此不写响应头、交给外层循环重试。
+type proxyStatusError struct {
+	code   int
+	target string
+}
+
+func (e *proxyStatusError) Error() string {
+	return fmt.Sprintf("上游返回 %d（%s）", e.code, hostFromURL(e.target))
 }
 
 // doProxyRequest 执行单次上游代理请求。若成功已将响应写入 w 并返回非 nil res；
@@ -865,10 +986,16 @@ func (a *Agent) doProxyRequest(w http.ResponseWriter, r *http.Request, target st
 	}
 	defer res.Body.Close()
 
-	// 上游非 2xx 时透传状态码，让客户端（dash.js / video 标签）自行处理。
-	// 同时透传 Content-Type 与响应体：Twitch 未开播是 404 + JSON
-	// （{"error":"Can not find channel"}），丢掉 body 后前端只能看到空 404，
-	// 用户完全不知道是「频道没开播」还是「代理坏了」。
+	// 上游 5xx 属于「换个候选可能就好」：mcdn 回源失败常见 502，而同一时刻
+	// upos 正常。此时还没写响应头，交给外层循环换下一个候选重试。
+	if res.StatusCode >= 500 {
+		return nil, &proxyStatusError{code: res.StatusCode, target: target}
+	}
+
+	// 其余非 2xx 直接透传，让客户端（dash.js / video 标签）自行处理。
+	// 4xx 多半是防盗链或签名过期，换节点也救不回来；同时必须透传 Content-Type
+	// 与响应体：Twitch 未开播是 404 + JSON（{"error":"Can not find channel"}），
+	// 丢掉 body 后前端只能看到空 404，用户完全不知道是「频道没开播」还是「代理坏了」。
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		if ct := res.Header.Get("Content-Type"); ct != "" {
 			w.Header().Set("Content-Type", ct)
@@ -932,9 +1059,34 @@ func (a *Agent) doProxyRequest(w http.ResponseWriter, r *http.Request, target st
 
 	w.WriteHeader(res.StatusCode)
 	logReader := newSpeedLoggerReader(res.Body, hostFromURL(target))
-	_, _ = io.Copy(w, logReader)
+	copyStreaming(w, logReader)
 	logReader.finish()
 	return res, nil
+}
+
+// copyStreaming 把上游响应体写给客户端，每读必写、写后立即 flush。
+//
+// 与点播分段不同，直播是一根实时吐数据的流：Go 的 ResponseWriter 自带
+// 缓冲，小段数据会攒在缓冲里等下一次写满才上线——观众侧表现为起播慢、
+// 码率低谷期画面一顿一顿。后端 streamBody（internal/proxy/upstream.go）
+// 同样逐次 flush，这里必须对齐。缓冲取 64KB：大于 FLV 直播常见的单次
+// 到达量，同时避免过小缓冲带来的高频系统调用。
+func copyStreaming(w http.ResponseWriter, body io.Reader) {
+	buf := make([]byte, 64<<10)
+	rc := http.NewResponseController(w)
+	for {
+		n, readErr := body.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				// 客户端断开（关闭页面 / flv.js 重连）：终止转发即可。
+				return
+			}
+			_ = rc.Flush()
+		}
+		if readErr != nil {
+			return
+		}
+	}
 }
 
 func (a *Agent) startHTTPServer() (*http.Server, error) {
@@ -942,8 +1094,11 @@ func (a *Agent) startHTTPServer() (*http.Server, error) {
 	// CORS 配置：使用 AllowedOriginFunc 回显具体 Origin 而非通配符 *。
 	// CLI 代理不需要浏览器发送 Cookie（本地配置已持有 Cookie），因此禁用 credentials，
 	// 避免浏览器因 Access-Control-Allow-Origin: * 与 Allow-Credentials: true 同时存在而拦截。
-	// CLI 仅监听 127.0.0.1，外部无法访问，回显任意 Origin 无安全风险。
-	handler := cors.New(cors.Options{
+	//
+	// 媒体路由必须允许任意 Origin：ZViewer 网页与 CLI 端口不同源，跨源取流是正常用法。
+	// 但带凭证的配置接口不能一起放开，改由 protectLocalSettings 校验 Host 与 Origin。
+	// 顺序很关键：它必须在 CORS 外层，否则预检请求会被 CORS 直接放行而不经过校验。
+	handler := protectLocalSettings(cors.New(cors.Options{
 		AllowOriginFunc: func(origin string) bool {
 			return true
 		},
@@ -952,7 +1107,7 @@ func (a *Agent) startHTTPServer() (*http.Server, error) {
 		AllowCredentials: false,
 		AllowedHeaders:   []string{"Range", "Content-Type", "Authorization"},
 		ExposedHeaders:   []string{"Content-Range", "Accept-Ranges", "Content-Length"},
-	}).Handler(mux)
+	}).Handler(mux), a.port)
 
 	srv := &http.Server{
 		Addr:    fmt.Sprintf("127.0.0.1:%d", a.port),

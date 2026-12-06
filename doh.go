@@ -32,7 +32,21 @@ import (
 	"time"
 )
 
-const dohEndpoint = "https://doh.pub/dns-query"
+// dohEndpoints 是解析媒体 CDN 域名的 DoH 端点（JSON 口径）。
+//
+// 必须是**多个**端点、结果全部合并：不同 DoH 提供商对同一个 CloudFront
+// distribution 给出的边缘地址集不同，可用性还可能完全相反。实测 2026-12
+// （nacho_dayo 往期直播，d3vd9lfkzbru3h.cloudfront.net）：
+//
+//	doh.pub → 18.65.59.191/.23/.112/.28    整组 RST（TLS 阶段被掐断）
+//	alidns  → 143.204.178.185/.57/.144/.10 全部 200，分片 10MB 正常下载
+//
+// 只查一个端点时，若它给的是坏的那批，候选集里压根没有可用地址，
+// 拨号重试救不回来 —— 这就是「关了代理播不了录播」的直接原因。
+var dohEndpoints = []string{
+	"https://doh.pub/dns-query",
+	"https://dns.alidns.com/resolve",
+}
 
 const dohCacheTTL = 5 * time.Minute
 
@@ -157,17 +171,13 @@ func playlistURLs(line string) []string {
 	}
 }
 
-// resolveCDNAll 用 DoH 解析主机名的全部 A 记录，带进程内缓存。
-//
-// 返回的列表里可能混着不可用地址（同一批 A 记录里不同边缘策略不一致），
-// 调用方必须逐个尝试。
-func resolveCDNAll(ctx context.Context, host string) ([]string, error) {
-	if v, ok := dohCache.Load(host); ok {
-		if e, ok := v.(dohCacheEntry); ok && time.Now().Before(e.expire) && len(e.ips) > 0 {
-			return e.ips, nil
-		}
+// queryDoH 向单个端点查询 host 的 A 记录。
+func queryDoH(ctx context.Context, endpoint, host string) ([]string, error) {
+	sep := "?"
+	if strings.Contains(endpoint, "?") {
+		sep = "&"
 	}
-	reqURL := dohEndpoint + "?name=" + url.QueryEscape(host) + "&type=A"
+	reqURL := endpoint + sep + "name=" + url.QueryEscape(host) + "&type=A"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
@@ -175,9 +185,12 @@ func resolveCDNAll(ctx context.Context, host string) ([]string, error) {
 	req.Header.Set("Accept", "application/dns-json")
 	resp, err := dohClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("DoH 解析 %s 失败: %w", host, err)
+		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s 返回 %d", endpoint, resp.StatusCode)
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 	if err != nil {
 		return nil, err
@@ -189,7 +202,7 @@ func resolveCDNAll(ctx context.Context, host string) ([]string, error) {
 		} `json:"Answer"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("DoH 响应解析失败: %w", err)
+		return nil, fmt.Errorf("响应解析失败: %w", err)
 	}
 	ips := make([]string, 0, len(parsed.Answer))
 	seen := make(map[string]bool, len(parsed.Answer))
@@ -203,8 +216,77 @@ func resolveCDNAll(ctx context.Context, host string) ([]string, error) {
 		seen[a.Data] = true
 		ips = append(ips, a.Data)
 	}
+	return ips, nil
+}
+
+// resolveCDNAll 用多个 DoH 端点解析主机名的全部 A 记录，带进程内缓存。
+//
+// 各端点并发查询、结果按端点顺序交错合并：首个候选不会总是某个提供商
+// （可能是坏的那批）的首个地址；坏地址在并发拨号里被淘汰后，后面的候选
+// 来自其他端点。返回列表仍可能混着不可用地址，调用方必须逐个尝试。
+func resolveCDNAll(ctx context.Context, host string) ([]string, error) {
+	if v, ok := dohCache.Load(host); ok {
+		if e, ok := v.(dohCacheEntry); ok && time.Now().Before(e.expire) && len(e.ips) > 0 {
+			return e.ips, nil
+		}
+	}
+
+	endpoints := dohEndpoints
+	if len(endpoints) == 0 {
+		endpoints = []string{"https://doh.pub/dns-query"}
+	}
+
+	type result struct {
+		idx int
+		ips []string
+		err error
+	}
+	ch := make(chan result, len(endpoints))
+	for i, ep := range endpoints {
+		go func(idx int, endpoint string) {
+			ips, err := queryDoH(ctx, endpoint, host)
+			ch <- result{idx: idx, ips: ips, err: err}
+		}(i, ep)
+	}
+
+	buckets := make([][]string, len(endpoints))
+	errs := make([]error, len(endpoints))
+	for range endpoints {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case r := <-ch:
+			if r.err != nil {
+				errs[r.idx] = r.err
+				continue
+			}
+			buckets[r.idx] = r.ips
+		}
+	}
+
+	// 交错合并：pub[0], ali[0], pub[1], ali[1], …
+	ips := make([]string, 0, 16)
+	seen := make(map[string]bool, 16)
+	for depth := 0; ; depth++ {
+		added := false
+		for _, bucket := range buckets {
+			if depth >= len(bucket) {
+				continue
+			}
+			ip := bucket[depth]
+			added = true
+			if seen[ip] {
+				continue
+			}
+			seen[ip] = true
+			ips = append(ips, ip)
+		}
+		if !added {
+			break
+		}
+	}
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("DoH 未解析出 %s 的 A 记录", host)
+		return nil, fmt.Errorf("DoH 未解析出 %s 的 A 记录（%d 个端点全部失败，首个错误: %v）", host, len(endpoints), errs[0])
 	}
 	dohCache.Store(host, dohCacheEntry{ips: ips, expire: time.Now().Add(dohCacheTTL)})
 	return ips, nil

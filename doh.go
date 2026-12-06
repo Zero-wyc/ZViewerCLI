@@ -88,6 +88,31 @@ func isTwitchCDN(host string) bool {
 	return ok
 }
 
+// twitchMediaHostSuffixes 是「Twitch 媒体的宿主 CDN」后缀（仅用于选路）。
+//
+// 往期直播的分片在 Twitch 的 CloudFront distribution 上。单列一份比
+// isTwitchCDN 更宽的判定，是因为学习表在进程刚起时是空的：按 isTwitchCDN
+// 决定「要不要走 DoH」，首次请求就会退回系统 DNS —— 而系统 DNS 对这一批
+// 域名给的正是整组被 RST 的地址（2026-12 实测）。
+//
+// 不并进 isTwitchCDN：那个函数还决定清单改写范围，放宽到整个 cloudfront.net
+// 会把非 Twitch 的 HLS 源也改写成 CLI 代理。
+var twitchMediaHostSuffixes = []string{"cloudfront.net"}
+
+// isTwitchMediaHost 判断拨号时是否应当用 DoH + 多地址并发。
+func isTwitchMediaHost(host string) bool {
+	if isTwitchCDN(host) {
+		return true
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
+	for _, suffix := range twitchMediaHostSuffixes {
+		if h == suffix || strings.HasSuffix(h, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 // rememberPlaylistCDNHosts 把清单里的绝对 URL 主机登记为 Twitch 媒体主机。
 //
 // 往期直播的主清单在 usher.ttvnw.net，而子清单在别的 distribution 上；
@@ -186,8 +211,52 @@ func resolveCDNAll(ctx context.Context, host string) ([]string, error) {
 }
 
 // cdnCandidates 返回 Twitch 主机的候选地址：DoH 优先，系统 DNS 兜底。
+//
+// DoH 必须阻塞等待且排在前面：系统 DNS 对 Twitch 的 CloudFront distribution
+// 给的是整组坏地址，抢在 DoH 前面用等于直接失败。热态 DoH 走缓存 0ms，
+// 冷态约 150-250ms；系统 DNS 并发在途，不阻塞主路径。
 func cdnCandidates(ctx context.Context, host string) []string {
-	var out []string
+	type lookup struct{ ips []string }
+
+	dohCh := make(chan lookup, 1)
+	sysCh := make(chan lookup, 1)
+	go func() {
+		ips, err := resolveCDNAll(ctx, host)
+		if err != nil {
+			ips = nil
+		}
+		dohCh <- lookup{ips: ips}
+	}()
+	go func() {
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			sysCh <- lookup{}
+			return
+		}
+		sys := make([]string, 0, len(addrs))
+		for _, a := range addrs {
+			if v4 := a.IP.To4(); v4 != nil {
+				sys = append(sys, v4.String())
+			}
+		}
+		sysCh <- lookup{ips: sys}
+	}()
+
+	var dohIPs, sysIPs []string
+	select {
+	case l := <-dohCh:
+		dohIPs = l.ips
+	case <-ctx.Done():
+		return nil
+	case <-time.After(cdnDoHDeadline):
+	}
+	select {
+	case l := <-sysCh:
+		sysIPs = l.ips
+	default:
+	}
+
+	out := make([]string, 0, len(dohIPs)+len(sysIPs))
 	seen := map[string]bool{}
 	add := func(ips []string) {
 		for _, ip := range ips {
@@ -198,23 +267,25 @@ func cdnCandidates(ctx context.Context, host string) []string {
 			out = append(out, ip)
 		}
 	}
-	if ips, err := resolveCDNAll(ctx, host); err == nil {
-		add(ips)
-	}
-	if addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host); err == nil {
-		sys := make([]string, 0, len(addrs))
-		for _, a := range addrs {
-			if v4 := a.IP.To4(); v4 != nil {
-				sys = append(sys, v4.String())
-			}
-		}
-		add(sys)
-	}
+	add(dohIPs)
+	add(sysIPs)
 	return out
 }
 
+// cdnDoHDeadline 是等待 DoH 的上限，超过就用系统 DNS 先上网。
+const cdnDoHDeadline = 1200 * time.Millisecond
+
+// cdnHedgeDelay 是并发拨号时相邻两个地址的启动间隔。
+const cdnHedgeDelay = 120 * time.Millisecond
+
+// cdnSessionCache 复用 TLS 会话票据，省掉重复握手的证书校验开销。
+var cdnSessionCache = tls.NewLRUClientSessionCache(64)
+
 // twitchCDNDialTLSContext 返回 DialTLSContext：Twitch 媒体主机用 DoH + 多地址
-// TLS 重试，其余主机走系统 DNS + 标准握手。
+// 并发拨号，其余主机走系统 DNS + 标准握手。
+//
+// 并发而不是串行：一批 A 记录里常混着被 RST 的边缘，单个地址要 200ms~1.2s
+// 才失败；串行时哪怕可用地址排在后面，也要先白等前几个。
 func twitchCDNDialTLSContext(base *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
@@ -223,7 +294,7 @@ func twitchCDNDialTLSContext(base *net.Dialer) func(context.Context, string, str
 		}
 		host = strings.ToLower(host)
 
-		if !isTwitchCDN(host) {
+		if !isTwitchMediaHost(host) {
 			conn, err := base.DialContext(ctx, network, addr)
 			if err != nil {
 				return nil, err
@@ -231,18 +302,50 @@ func twitchCDNDialTLSContext(base *net.Dialer) func(context.Context, string, str
 			return tlsHandshake(ctx, conn, host)
 		}
 
+		ips := cdnCandidates(ctx, host)
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("Twitch CDN %s 没有可用地址", host)
+		}
+		if len(ips) == 1 {
+			return dialTwitchTLS(ctx, ips[0], port, host)
+		}
+
+		raceCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		type dialResult struct {
+			conn net.Conn
+			ip   string
+			err  error
+		}
+		results := make(chan dialResult, len(ips))
+		go func() {
+			for i, ip := range ips {
+				if i > 0 {
+					select {
+					case <-raceCtx.Done():
+						return
+					case <-time.After(cdnHedgeDelay):
+					}
+				}
+				go func(ip string) {
+					conn, err := dialTwitchTLS(raceCtx, ip, port, host)
+					results <- dialResult{conn: conn, ip: ip, err: err}
+				}(ip)
+			}
+		}()
+
 		var lastErr error
-		for _, ip := range cdnCandidates(ctx, host) {
-			raw, err := base.DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
-			if err != nil {
-				lastErr = err
-				continue
+		for range ips {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case r := <-results:
+				if r.err == nil {
+					return r.conn, nil
+				}
+				lastErr = r.err
 			}
-			conn, err := tlsHandshake(ctx, raw, host)
-			if err == nil {
-				return conn, nil
-			}
-			lastErr = err
 		}
 		if lastErr == nil {
 			lastErr = fmt.Errorf("Twitch CDN %s 没有可用地址", host)
@@ -251,12 +354,35 @@ func twitchCDNDialTLSContext(base *net.Dialer) func(context.Context, string, str
 	}
 }
 
+// dialTwitchTLS 连一个地址并在其上完成 TLS 握手。
+func dialTwitchTLS(ctx context.Context, ip, port, host string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second}
+	raw, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
+	if err != nil {
+		return nil, err
+	}
+	conn := tls.Client(raw, &tls.Config{
+		ServerName:         host,
+		NextProtos:         []string{"http/1.1"},
+		MinVersion:         tls.VersionTLS12,
+		ClientSessionCache: cdnSessionCache,
+	})
+	hctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	if err := conn.HandshakeContext(hctx); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
 // tlsHandshake 在已建立的 TCP 连接上完成 TLS 握手（按真实主机名校验证书）。
 func tlsHandshake(ctx context.Context, raw net.Conn, host string) (net.Conn, error) {
 	conn := tls.Client(raw, &tls.Config{
-		ServerName: host,
-		NextProtos: []string{"http/1.1"},
-		MinVersion: tls.VersionTLS12,
+		ServerName:         host,
+		NextProtos:         []string{"http/1.1"},
+		MinVersion:         tls.VersionTLS12,
+		ClientSessionCache: cdnSessionCache,
 	})
 	hctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()

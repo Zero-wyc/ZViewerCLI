@@ -944,6 +944,18 @@ func (a *Agent) handleProxy(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, `{"error":"代理请求失败"}`, http.StatusBadGateway)
 }
 
+// isM3U8Response 判断上游响应是不是 HLS 清单。
+//
+// 不能只看 Content-Type：部分 CDN 对 .m3u8 返回 application/octet-stream，
+// 按类型判断就会漏掉改写——浏览器随后拿着裸 CDN 地址直连，那条线路在
+// 国内是整组被 RST 的。path 后缀是可靠信号（usher 与 CloudFront 都带 .m3u8）。
+func isM3U8Response(contentType, path string) bool {
+	if strings.Contains(strings.ToLower(contentType), "mpegurl") {
+		return true
+	}
+	return strings.HasSuffix(strings.ToLower(path), ".m3u8")
+}
+
 // proxyStatusError 表示上游返回了 5xx：属于「换下一个候选可能就好了」的失败，
 // 因此不写响应头、交给外层循环重试。
 type proxyStatusError struct {
@@ -1051,7 +1063,7 @@ func (a *Agent) doProxyRequest(w http.ResponseWriter, r *http.Request, target st
 	// Twitch 的 CloudFront distribution 上（twitch.tv 后缀之外），只看自有
 	// 域名会把它们漏掉，浏览器又会拿着裸 CDN 地址去直连。
 	if targetURL != nil && isTwitchCDN(targetURL.Hostname()) &&
-		strings.Contains(strings.ToLower(upstreamContentType), "mpegurl") {
+		isM3U8Response(upstreamContentType, targetURL.Path) {
 		body, readErr := io.ReadAll(io.LimitReader(res.Body, 8<<20))
 		if readErr != nil {
 			return nil, readErr

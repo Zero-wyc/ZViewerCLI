@@ -32,18 +32,24 @@ jobs:
             runner: windows-latest
             upx: true
             ext: .exe
+            tags: desktop,production
+            ldflags: -s -w -H windowsgui
           - target: linux-amd64
             goos: linux
             goarch: amd64
             runner: ubuntu-latest
             upx: true
             ext: ''
+            tags: ''
+            ldflags: -s -w
           - target: linux-arm64
             goos: linux
             goarch: arm64
             runner: ubuntu-latest
             upx: true
             ext: ''
+            tags: ''
+            ldflags: -s -w''
           # macOS 不做 CI 自动构建：本仓库的 runner 组没有可用的 macOS 配置
           # （darwin 任务会以 "The configuration 'macos-14-arm64-us-default'
           # is not supported" 直接失败，后面的 release 也就跟着断）。
@@ -60,11 +66,19 @@ jobs:
           go-version-file: go.mod
 
       - name: Build binary
+        shell: bash
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: 0
-        run: go build -ldflags="-s -w" -trimpath -o ${{ env.BINARY_NAME }}-${{ matrix.target }}${{ matrix.ext }} .
+          BUILD_TAGS: ${{ matrix.tags }}
+          BUILD_LDFLAGS: ${{ matrix.ldflags }}
+        run: |
+          args=(-ldflags "$BUILD_LDFLAGS" -trimpath -o "${{ env.BINARY_NAME }}-${{ matrix.target }}${{ matrix.ext }}" .)
+          if [ -n "$BUILD_TAGS" ]; then
+            args=(-tags "$BUILD_TAGS" "${args[@]}")
+          fi
+          go build "${args[@]}"
 
       # ── UPX 安装（仅 Windows 和 Linux）──
 

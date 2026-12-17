@@ -6,13 +6,14 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"strings"
 	"time"
 )
 
 const (
-	version   = "0.2.5"
+	version   = "0.3.0"
 	userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
@@ -29,6 +30,7 @@ func main() {
 		insecure  bool
 		setupMode bool
 		noOpen    bool
+		noGUI     bool
 		showHelp  bool
 	)
 
@@ -38,9 +40,17 @@ func main() {
 	flag.StringVar(&cookie, "cookie", "", "B站 Cookie")
 	flag.BoolVar(&insecure, "insecure", false, "信任自签名/无效 TLS 证书（跳过证书校验，也可用环境变量 ZVIEWER_CLI_INSECURE=1）")
 	flag.BoolVar(&setupMode, "setup", true, "启动本地配置页面")
-	flag.BoolVar(&noOpen, "no-open", true, "不自动打开浏览器")
+	flag.BoolVar(&noOpen, "no-open", true, "不自动打开浏览器；显式传入时 Windows 也退回无窗口模式")
+	flag.BoolVar(&noGUI, "no-gui", false, "不启动 Windows 图形窗口（使用本地网页/无窗口模式）")
 	flag.BoolVar(&showHelp, "help", false, "显示帮助")
 	flag.Parse()
+
+	noOpenSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "no-open" {
+			noOpenSet = true
+		}
+	})
 
 	// 旗标优先，其次环境变量 ZVIEWER_CLI_INSECURE=1
 	SetAllowInsecureTLS(insecure || os.Getenv("ZVIEWER_CLI_INSECURE") == "1")
@@ -81,6 +91,39 @@ func main() {
 	}
 
 	agent := newAgent(port, cfg)
+	agent.mesh.SetOnReady(func(forwardPort int) {
+		scheme := "http"
+		if cur := agent.mesh.Snapshot().Config; cur != nil && cur.Scheme == "https" {
+			scheme = "https"
+		}
+		serverURL := fmt.Sprintf("%s://127.0.0.1:%d", scheme, forwardPort)
+		logf("EasyTier 组网已就绪，服务器地址切换为 %s", serverURL)
+		current := agent.state.Config
+		if current == nil {
+			current = &LocalConfig{ResolveSource: resolveSourceHost}
+		}
+		next := *current
+		next.ServerURL = serverURL
+		agent.setConfig(&next)
+		_ = saveConnectionConfig(&next)
+		go func() {
+			for i := 0; i < 15; i++ {
+				if !agent.mesh.Running() {
+					return
+				}
+				if agent.state.Connected {
+					return
+				}
+				if err := agent.doConnect(); err == nil {
+					logf("已通过 EasyTier 连接服务器")
+					return
+				} else {
+					logf("通过 EasyTier 连接服务器失败: %v", err)
+				}
+				time.Sleep(2 * time.Second)
+			}
+		}()
+	})
 
 	srv, err := agent.startHTTPServer()
 	if err != nil {
@@ -95,7 +138,10 @@ func main() {
 	// 第一件事就是确认 CLI 有没有跟随系统代理（见 netproxy.go）。
 	logf("出站方式: %s", describeProxy())
 
-	if setupMode {
+	// 仅 Windows 提供图形窗口；Linux / macOS 保持本地网页 + 无窗口模式。
+	useGUI := runtime.GOOS == "windows" && !noGUI && setupMode && !noOpenSet
+
+	if setupMode && !useGUI {
 		u := fmt.Sprintf("http://127.0.0.1:%d", port)
 		if cfg.ServerURL != "" {
 			u += "?server=" + urlEncode(cfg.ServerURL)
@@ -126,6 +172,25 @@ func main() {
 		}()
 	}
 
+	// 恢复上次的 EasyTier 组网（仅已下载组件时自动启动，避免启动即联网下载）。
+	agent.meshAutoStart()
+
+	stopCh := make(chan os.Signal, 1)
+	signal.Notify(stopCh, os.Interrupt)
+	go func() {
+		<-stopCh
+		logf("收到退出信号，正在清理 EasyTier…")
+		agent.mesh.Cleanup()
+		_ = srv.Close()
+		os.Exit(0)
+	}()
+
+	if useGUI && runWindowsGUI(agent, agent.handler()) {
+		agent.mesh.Cleanup()
+		_ = srv.Close()
+		return
+	}
+
 	select {}
 }
 
@@ -143,8 +208,10 @@ CLI 全局注册到服务器（不绑定房间）：只需填写后端地址 + B
 	flag.PrintDefaults()
 	fmt.Println(`
 示例:
-  zviewer-cli                          # 启动命令行（不自动打开浏览器）
+  zviewer-cli                          # Windows 启动窗口；其他平台启动本地服务
   zviewer-cli --no-open=false          # 启动时自动打开浏览器
+  zviewer-cli --no-open=true           # 强制无窗口模式（桌面端代管用）
+  zviewer-cli --no-gui                 # 不启动 Windows 图形窗口
   zviewer-cli --server http://localhost:3333 --cookie "..."
   zviewer-cli --server https://example.com --insecure   # 自签名证书服务器`)
 }

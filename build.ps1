@@ -15,7 +15,7 @@ Set-Location $PSScriptRoot
 
 $C_GO = "C:\Program Files\Go\bin\go.exe"
 $C_DIST = Join-Path $env:TEMP "zviewer-cli-dist"
-$C_VER = "0.2.0"
+$C_VER = "0.3.0"
 
 $L_INFO = "[INFO]"
 $L_OK = "[OK]"
@@ -76,7 +76,13 @@ function Build-Binary {
     $env:GOARCH = $Arch
     $env:CGO_ENABLED = 0
 
-    & $C_GO build -ldflags="-s -w" -trimpath -o $outputPath .
+    if ($TargetOS -eq "windows") {
+        # Windows 产出 Wails 窗口 + 托盘（GUI 子系统）；桌面端代管时传 -no-open=true 走无窗口模式
+        & $C_GO build -tags "desktop,production" -ldflags="-s -w -H windowsgui" -trimpath -o $outputPath .
+    } else {
+        # Linux / macOS 保持无窗口浏览器模式，不引入 Wails / cgo
+        & $C_GO build -ldflags="-s -w" -trimpath -o $outputPath .
+    }
 
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Build failed for $TargetOS/$Arch"

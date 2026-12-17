@@ -10,11 +10,15 @@ import (
 // 带凭证的本地配置接口：读写 B站 Cookie、扫码登录、连接与断开服务器。
 // 这些路径一旦被跨站请求打到，等于账号被接管，因此单独加来源校验。
 var credentialPaths = map[string]bool{
-	"/api/config":     true,
-	"/api/qr":         true,
-	"/api/qr/poll":    true,
-	"/api/connect":    true,
-	"/api/disconnect": true,
+	"/api/config":      true,
+	"/api/qr":          true,
+	"/api/qr/poll":     true,
+	"/api/connect":     true,
+	"/api/disconnect":  true,
+	"/api/mesh/status": true,
+	"/api/mesh/parse":  true,
+	"/api/mesh/start":  true,
+	"/api/mesh/stop":   true,
 }
 
 // protectLocalSettings 把带凭证的配置接口限制在本机设置页，其余路由原样放行。
@@ -35,6 +39,14 @@ func protectLocalSettings(next http.Handler, port int) http.Handler {
 		if !credentialPaths[r.URL.Path] {
 			next.ServeHTTP(w, r)
 			return
+		}
+		if isWailsHost(r.Host) {
+			// Windows 窗口模式（Wails）的页面由 http://wails.localhost 承载，
+			// 请求同源转发进本地 mux；只放行这个固定来源，其余仍走回环校验。
+			if isWailsOrigin(r.Header.Values("Origin")) {
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
 		if !isLoopbackHost(r.Host, port) || !isLocalOrigin(r.Header.Values("Origin"), port) {
 			http.Error(w, "Local CLI settings origin is not permitted", http.StatusForbidden)
@@ -84,6 +96,23 @@ func isLocalOrigin(origins []string, port int) bool {
 		return false
 	}
 	return isLoopbackHost(host, port)
+}
+
+// isWailsHost 判断请求是否来自 Wails 窗口页面（固定域名，无需端口）。
+func isWailsHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "wails.localhost" || h == "wails.localhost:80"
+}
+
+func isWailsOrigin(origins []string) bool {
+	if len(origins) == 0 {
+		return true
+	}
+	if len(origins) > 1 {
+		return false
+	}
+	origin := strings.ToLower(strings.TrimSpace(origins[0]))
+	return origin == "" || origin == "http://wails.localhost" || origin == "https://wails.localhost"
 }
 
 // isLoopbackName 只认回环字面量，不做 DNS 解析：解析会给攻击者留下 rebinding 窗口。

@@ -117,9 +117,9 @@ chmod +x zviewer-cli-darwin-arm64
 默认行为：
 
 - 本地 HTTP 服务监听 `http://127.0.0.1:9333`
-- 仅启动命令行，不自动打开浏览器（如需自动打开，添加 `-no-open=false`）
-
-手动访问 `http://127.0.0.1:9333` 进入配置页面。
+- **Windows**：默认启动 Wails 原生窗口（WinUI 风格极简界面），关闭按钮隐藏到系统托盘；右键托盘可恢复窗口或退出。传入 `-no-open=true`（桌面端代管）或 `-no-gui` 时退回无窗口模式
+- **Linux / macOS**：不启动图形窗口，仅启动本地服务，默认不自动打开浏览器（如需自动打开，添加 `-no-open=false`），手动访问 `http://127.0.0.1:9333`
+- **EasyTier 连接**：配置页可直接粘贴房主的「入网说明」，首次使用时联网下载 EasyTier 组件（约 25–33 MB，校验 SHA-256），以免管理员 `no_tun + 端口转发` 方式入网并自动连接宿主
 
 ### 3. 配置并连接
 
@@ -420,16 +420,16 @@ ZViewerCLI/
 ├── resolver.go       # Bilibili 视频解析、VIP 校验、缓存策略
 ├── bilibili.go       # Bilibili API 请求、二维码登录、Cookie 校验
 ├── wbi.go            # WBI 签名计算与缓存
-├── mp4box.go         # MP4 box 解析与 DASH MPD 生成
-├── page.go           # 本地配置页 HTML 与二维码页面
+├── mesh.go           # EasyTier 宾客端组网：组件下载、配置生成、端口转发
+├── ui_windows.go     # Windows Wails 窗口 + 系统托盘
+├── page.go           # 本地配置页 HTML（窗口与浏览器共用）
 ├── config.go         # 本地配置文件持久化
 ├── state.go          # 运行时状态管理
 ├── speedlog.go       # 代理流量日志
 ├── build.ps1         # 一键交叉编译脚本（含 UPX 压缩）
 ├── .github/workflows/ # GitHub Actions CI/CD 自动构建
 ├── go.mod            # Go 模块依赖
-├── dist/             # 预编译的多平台二进制文件
-└── m4s_head.bin      # m4s 初始化段模板
+└── dist/             # 预编译的多平台二进制文件
 ```
 
 ### 主要模块说明
@@ -442,7 +442,7 @@ ZViewerCLI/
 | `resolver.go` | 编排 Bilibili 解析流程：VIP 校验、视频信息、播放地址、MP4 降级 |
 | `bilibili.go` | 封装 Bilibili HTTP 请求、二维码登录、Cookie 验证 |
 | `wbi.go` | 获取并缓存 WBI 签名密钥，对请求参数进行签名 |
-| `mp4box.go` | 解析 MP4 box 结构，为 DASH 播放生成 MPD 清单 |
+| `mesh.go` | EasyTier 组网组件管理、入网、端口转发与状态轮询 |
 | `config.go` | 读写 `~/.zviewer/config.json`，保存 Cookie 与用户信息 |
 
 ---

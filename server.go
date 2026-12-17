@@ -157,6 +157,7 @@ type Agent struct {
 	state   *State
 	socket  *SocketClient
 	qrCache *QRSession
+	mesh    *MeshManager
 	// backupUrlCache 缓存每个主 CDN URL 对应的候选 URL 列表（含 backup）。
 	// 当 /proxy 代理主 URL 失败时，可按顺序尝试候选列表中的其他 URL。
 	backupUrlCache   map[string][]string
@@ -167,6 +168,7 @@ func newAgent(port int, cfg *LocalConfig) *Agent {
 	a := &Agent{
 		port:           port,
 		state:          &State{},
+		mesh:           NewMeshManager(),
 		backupUrlCache: make(map[string][]string),
 	}
 	if cfg != nil {
@@ -389,7 +391,7 @@ func (a *Agent) setupServer() *http.ServeMux {
 	mux.HandleFunc("/api/connect", a.handleConnect)
 	mux.HandleFunc("/api/disconnect", a.handleDisconnect)
 	mux.HandleFunc("/api/bili-info", a.handleBiliInfo)
-	mux.HandleFunc("/api/dash-mpd", a.handleDashMpd)
+	a.addMeshRoutes(mux)
 	mux.HandleFunc("/resolve", a.handleResolve)
 	mux.HandleFunc("/proxy", a.handleProxy)
 	mux.HandleFunc("/candidates", a.handleCandidates)
@@ -408,6 +410,7 @@ func (a *Agent) handleConfig(w http.ResponseWriter, r *http.Request) {
 			"userInfo":    a.state.UserInfo,
 			"cookieValid": a.state.CookieValid,
 			"insecure":    allowInsecureTLS,
+			"port":        a.port,
 		})
 	case http.MethodPost:
 		var body struct {
@@ -1110,7 +1113,10 @@ func copyStreaming(w http.ResponseWriter, body io.Reader) {
 	}
 }
 
-func (a *Agent) startHTTPServer() (*http.Server, error) {
+// handler 返回完整的本地 HTTP 处理器（CORS + 凭证接口来源校验 + 路由）。
+// Windows 窗口模式下同一处理器也作为 Wails 的 Asset Handler 使用，保证页面与
+// 接口同源，页面代码不必区分浏览器 / 窗口两种形态。
+func (a *Agent) handler() http.Handler {
 	mux := a.setupServer()
 	// CORS 配置：使用 AllowedOriginFunc 回显具体 Origin 而非通配符 *。
 	// CLI 代理不需要浏览器发送 Cookie（本地配置已持有 Cookie），因此禁用 credentials，
@@ -1119,7 +1125,7 @@ func (a *Agent) startHTTPServer() (*http.Server, error) {
 	// 媒体路由必须允许任意 Origin：ZViewer 网页与 CLI 端口不同源，跨源取流是正常用法。
 	// 但带凭证的配置接口不能一起放开，改由 protectLocalSettings 校验 Host 与 Origin。
 	// 顺序很关键：它必须在 CORS 外层，否则预检请求会被 CORS 直接放行而不经过校验。
-	handler := protectLocalSettings(cors.New(cors.Options{
+	return protectLocalSettings(cors.New(cors.Options{
 		AllowOriginFunc: func(origin string) bool {
 			return true
 		},
@@ -1129,10 +1135,12 @@ func (a *Agent) startHTTPServer() (*http.Server, error) {
 		AllowedHeaders:   []string{"Range", "Content-Type", "Authorization"},
 		ExposedHeaders:   []string{"Content-Range", "Accept-Ranges", "Content-Length"},
 	}).Handler(mux), a.port)
+}
 
+func (a *Agent) startHTTPServer() (*http.Server, error) {
 	srv := &http.Server{
 		Addr:    fmt.Sprintf("127.0.0.1:%d", a.port),
-		Handler: handler,
+		Handler: a.handler(),
 	}
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

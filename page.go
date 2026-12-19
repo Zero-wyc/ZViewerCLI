@@ -132,7 +132,8 @@ const setupPageHTML = `<!DOCTYPE html>
     .btn.subtle { border-color: transparent; background: transparent; font-weight: 500; }
     .btn.subtle:hover:not(:disabled) { background: var(--surface-hover); }
     .btn.danger { color: var(--error); }
-    .foot { display: flex; justify-content: flex-end; padding: 0 2px; }
+    .foot { display: flex; justify-content: flex-end; align-items: center; gap: 6px; padding: 0 2px; }
+    .foot .btn { width: auto; padding: 5px 10px; font-size: 12px; }
     .link {
       border: none; background: transparent; color: var(--text-muted);
       font: inherit; font-size: 12px; cursor: pointer; padding: 4px 6px; border-radius: var(--radius-sm);
@@ -195,10 +196,10 @@ const setupPageHTML = `<!DOCTYPE html>
           <input type="text" id="server" class="input" placeholder="http://localhost:3333" autocomplete="off" spellcheck="false" />
         </div>
         <button class="btn primary" id="connectBtn" type="button">连接</button>
-        <button class="btn" id="meshOpenBtn" type="button">EasyTier 连接</button>
         <div class="status hidden" id="mainStatus"></div>
       </div>
       <div class="foot">
+        <button class="btn" id="meshOpenBtn" type="button">EasyTier 连接</button>
         <button class="link" id="openAdvanced" type="button">高级设置 ›</button>
       </div>
     </div>
@@ -536,11 +537,29 @@ const setupPageHTML = `<!DOCTYPE html>
     $('parseInviteBtn').addEventListener('click', parseInvite)
     $('inviteText').addEventListener('blur', () => { if ($('inviteText').value.trim() && !$('meshName').value.trim()) parseInvite() })
     $('meshJoinBtn').addEventListener('click', async () => {
+      const btn = $('meshJoinBtn')
+      if (meshState && meshState.downloading) return
+      if (meshState && meshState.available === false) {
+        // 组件尚未下载时，这一页先只做「下载 EasyTier 组件」；下完再变成加入并连接。
+        btn.disabled = true
+        setStatus($('meshStatus'), '正在连接下载源…')
+        try {
+          const res = await fetch('/api/mesh/download', { method: 'POST' })
+          const data = await res.json()
+          if (!res.ok || !data.success) throw new Error(data.message || (data.status && data.status.message) || '下载启动失败')
+          if (data.status) { meshState = data.status; renderMesh(data.status) }
+          refreshMesh()
+        } catch (err) {
+          setStatus($('meshStatus'), err.message, 'error')
+          btn.disabled = false
+        }
+        return
+      }
       const cfg = collectMeshConfig()
       if (!cfg.networkName || !cfg.networkSecret) { setStatus($('meshStatus'), '请填写网络名称和网络密钥', 'error'); return }
       if (!cfg.hostVirtualIP) { setStatus($('meshStatus'), '请填写宿主虚拟 IP（或粘贴完整入网说明）', 'error'); return }
       meshAutoConnected = false
-      $('meshJoinBtn').disabled = true
+      btn.disabled = true
       setStatus($('meshStatus'), '正在准备 EasyTier…')
       try {
         const res = await fetch('/api/mesh/start', {
@@ -554,7 +573,7 @@ const setupPageHTML = `<!DOCTYPE html>
       } catch (err) {
         setStatus($('meshStatus'), err.message, 'error')
       } finally {
-        $('meshJoinBtn').disabled = false
+        btn.disabled = false
       }
     })
     $('meshStopBtn').addEventListener('click', async () => {
@@ -585,11 +604,16 @@ const setupPageHTML = `<!DOCTYPE html>
           text = status.message || '组网启动失败'
           kind = 'error'
         } else {
-          text = status.message || '未启动组网'
+          text = status.message || (status.available === false ? '尚未下载 EasyTier 组件，点击上方按钮下载' : '未启动组网')
         }
       }
       setStatus($('meshStatus'), text, kind)
-      $('meshJoinBtn').textContent = status && status.state === 'running' ? '重新加入' : '加入并连接'
+      const downloading = !!(status && status.downloading)
+      const missing = !!(status && status.available === false)
+      if (downloading) $('meshJoinBtn').textContent = '下载中 ' + (status.progress || 0) + '%'
+      else if (missing) $('meshJoinBtn').textContent = '下载 EasyTier 组件'
+      else $('meshJoinBtn').textContent = status && status.state === 'running' ? '重新加入' : '加入并连接'
+      $('meshJoinBtn').disabled = downloading
       if (status && status.state === 'running' && status.forwardPort) {
         $('meshForwardPort').value = String(status.forwardPort)
         $('server').value = 'http://127.0.0.1:' + status.forwardPort

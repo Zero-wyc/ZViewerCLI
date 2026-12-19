@@ -13,6 +13,7 @@ func (a *Agent) addMeshRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/mesh/status", a.handleMeshStatus)
 	mux.HandleFunc("/api/mesh/parse", a.handleMeshParse)
 	mux.HandleFunc("/api/mesh/start", a.handleMeshStart)
+	mux.HandleFunc("/api/mesh/download", a.handleMeshDownload)
 	mux.HandleFunc("/api/mesh/stop", a.handleMeshStop)
 }
 
@@ -58,6 +59,20 @@ func (a *Agent) handleMeshStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status, err := a.mesh.Start(cfg)
+	if err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error(), "status": status})
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "status": status})
+}
+
+// handleMeshDownload 仅下载 EasyTier 组件，不加入网络。
+func (a *Agent) handleMeshDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	status, err := a.mesh.DownloadComponent()
 	if err != nil {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error(), "status": status})
 		return

@@ -622,6 +622,49 @@ func (m *MeshManager) fail(msg string) {
 	logf("[mesh] %s", msg)
 }
 
+// DownloadComponent 仅按需下载当前平台的 EasyTier 组件，不启动入网。
+// 界面首次进入 EasyTier 页时用：先下载组件，下载完成后才显示「加入并连接」。
+func (m *MeshManager) DownloadComponent() (MeshStatus, error) {
+	spec, err := meshSpecForPlatform()
+	if err != nil {
+		return m.Snapshot(), err
+	}
+	m.mu.Lock()
+	if m.Available() || m.downloading {
+		m.mu.Unlock()
+		return m.Snapshot(), nil
+	}
+	if m.cmd != nil || m.state == "starting" {
+		m.mu.Unlock()
+		return m.Snapshot(), errors.New("组网正在启动或运行中")
+	}
+	m.downloading = true
+	m.progress = 0
+	m.message = "正在下载 EasyTier 组件…"
+	m.state = "stopped"
+	m.mu.Unlock()
+	go func() {
+		downloadErr := m.downloadComponent(spec)
+		m.mu.Lock()
+		m.downloading = false
+		if downloadErr != nil {
+			m.progress = 0
+			m.state = "error"
+			m.message = "下载 EasyTier 组件失败：" + downloadErr.Error()
+		} else {
+			m.progress = 100
+			m.message = "EasyTier 组件已下载，可以加入并连接"
+		}
+		m.mu.Unlock()
+		if downloadErr != nil {
+			logf("[mesh] 下载 EasyTier 组件失败: %v", downloadErr)
+		} else {
+			logf("[mesh] EasyTier 组件已下载")
+		}
+	}()
+	return m.Snapshot(), nil
+}
+
 func (m *MeshManager) startAsync(cfg MeshConfig) {
 	spec, err := meshSpecForPlatform()
 	if err != nil {

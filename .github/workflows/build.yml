@@ -49,7 +49,7 @@ jobs:
             upx: true
             ext: ''
             tags: ''
-            ldflags: -s -w''
+            ldflags: -s -w
           # macOS 不做 CI 自动构建：本仓库的 runner 组没有可用的 macOS 配置
           # （darwin 任务会以 "The configuration 'macos-14-arm64-us-default'
           # is not supported" 直接失败，后面的 release 也就跟着断）。

@@ -179,6 +179,32 @@ const setupPageHTML = `<!DOCTYPE html>
     .section-title { font-size: 13px; font-weight: 600; }
     .kv { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--text-muted); }
     .kv b { color: var(--text); font-weight: 500; text-align: right; word-break: break-all; }
+    /* EasyTier 一键直连确认弹窗：只在 Windows GUI 窗口里显示 */
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 50;
+      background: rgba(0, 0, 0, .38);
+      display: flex; align-items: center; justify-content: center;
+      padding: 14px;
+    }
+    .modal {
+      width: 100%; max-width: 400px; max-height: calc(100vh - 28px);
+      overflow-y: auto;
+      background: var(--card); border: 1px solid var(--border-strong);
+      border-radius: var(--radius); padding: 16px;
+      display: flex; flex-direction: column; gap: 10px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, .28);
+    }
+    .modal-title { font-size: 15px; font-weight: 600; }
+    .modal-copy { font-size: 13px; color: var(--text-muted); line-height: 1.55; }
+    .modal-url {
+      display: block; padding: 8px 10px; border-radius: var(--radius-sm);
+      background: var(--surface); border: 1px solid var(--border);
+      font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+      font-size: 12px; line-height: 1.5; color: var(--text);
+      word-break: break-all; user-select: all;
+    }
+    .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
+    .modal-actions .btn { width: auto; min-width: 96px; }
   </style>
 </head>
 <body>
@@ -292,6 +318,20 @@ const setupPageHTML = `<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="modal-backdrop hidden" id="easytierModal" role="presentation">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="etModalTitle">
+      <div class="modal-title" id="etModalTitle">检测到服务端已开启 EasyTier</div>
+      <div class="modal-copy">可通过虚拟局域网一键自动入网并直连服务端，不再经过 Cloudflare，连接更稳定、延迟更低。</div>
+      <div class="modal-copy">虚拟局域网 ZViewer 访问地址：</div>
+      <code class="modal-url" id="etAccessUrl"></code>
+      <div class="status hidden" id="etModalStatus"></div>
+      <div class="modal-actions">
+        <button class="btn" id="etCancelBtn" type="button">暂不使用</button>
+        <button class="btn primary" id="etJoinBtn" type="button">一键连接</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const params = new URLSearchParams(location.search)
     if (params.get('desktop') === '1') document.documentElement.classList.add('desktop-embedded')
@@ -302,6 +342,9 @@ const setupPageHTML = `<!DOCTYPE html>
     let meshState = { state: 'stopped', forwardPort: 0, available: false }
     let meshAutoConnected = false
     let qrTimer = null, currentQrKey = null
+    // EasyTier 一键直连弹窗状态：guiMode 仅 Windows Wails 窗口为 true
+    let guiMode = false, easytierHint = null, usingEasytier = false
+    let etDismissedKey = '', etModalKey = '', etJoinBusy = false, configPollTimer = null
 
     // Windows 窗口模式下内容高度自适应：按当前可见视图的 .app 高度调整外框高度。
     // 外框与内容区的高度差（标题栏 + 边框）在首次运行时用 WindowGetSize 与
@@ -450,6 +493,7 @@ const setupPageHTML = `<!DOCTYPE html>
       if (!server) { setMainStatus('请填写服务器地址', 'error'); return false }
       if (source === 'local' && !cookie) { setMainStatus('本地 Cookie 解析需要先登录 B站', 'error'); return false }
       connecting = true
+      etDismissedKey = ''
       updateConnectButton()
       setMainStatus('正在连接…')
       try {
@@ -597,12 +641,14 @@ const setupPageHTML = `<!DOCTYPE html>
           text = '已加入网络'
           if (status.virtualIp) text += ' · 本机虚拟 IP ' + status.virtualIp
           if (status.forwardPort) text += '\n转发端口 127.0.0.1:' + status.forwardPort + ' → ' + (status.target || '宿主')
+          if (easytierHint && easytierHint.accessURL) text += '\n虚拟局域网访问地址 ' + easytierHint.accessURL
           if (status.peers && status.peers.length > 1) text += '\n已发现 ' + (status.peers.length - 1) + ' 个对端节点'
           kind = 'success'
           if (status.message) { text += '\n' + status.message; kind = 'warn' }
         } else if (status.state === 'error') {
           text = status.message || '组网启动失败'
           kind = 'error'
+          if (guiMode && etDismissedKey) setMainStatus('EasyTier 连接失败：' + text, 'error')
         } else {
           text = status.message || (status.available === false ? '尚未下载 EasyTier 组件，点击上方按钮下载' : '未启动组网')
         }
@@ -615,8 +661,10 @@ const setupPageHTML = `<!DOCTYPE html>
       else $('meshJoinBtn').textContent = status && status.state === 'running' ? '重新加入' : '加入并连接'
       $('meshJoinBtn').disabled = downloading
       if (status && status.state === 'running' && status.forwardPort) {
+        const scheme = (status.config && status.config.scheme) || 'http'
         $('meshForwardPort').value = String(status.forwardPort)
-        $('server').value = 'http://127.0.0.1:' + status.forwardPort
+        $('server').value = scheme + '://127.0.0.1:' + status.forwardPort
+        if (scheme === 'https') $('insecureTls').checked = true
         if (!meshAutoConnected) {
           meshAutoConnected = true
           setMainStatus('EasyTier 已就绪，正在连接服务器…')
@@ -644,19 +692,89 @@ const setupPageHTML = `<!DOCTYPE html>
         meshPollTimer = setTimeout(refreshMesh, 1200)
       }
     }
+    function hintKey(hint) {
+      if (!hint || !hint.ready) return ''
+      return [hint.networkName || '', hint.hostVirtualIP || '', hint.hostPort || 0, hint.scheme || ''].join('|')
+    }
+    function showEasytierModal(hint) {
+      const scheme = hint.scheme || 'http'
+      $('etAccessUrl').textContent = hint.accessURL || (scheme + '://' + hint.hostVirtualIP + ':' + hint.hostPort + '/')
+      setStatus($('etModalStatus'), '', '')
+      $('easytierModal').classList.remove('hidden')
+      scheduleWindowHeight()
+    }
+    function hideEasytierModal() {
+      if ($('easytierModal').classList.contains('hidden')) return
+      $('easytierModal').classList.add('hidden')
+      scheduleWindowHeight()
+    }
+    function maybeShowEasytierModal() {
+      // 弹窗只在 CLI 的 Windows GUI 界面出现；浏览器/无窗口模式保持原流程
+      if (!guiMode || !connected || usingEasytier || etJoinBusy) return
+      if (!easytierHint || !easytierHint.ready) return
+      const key = hintKey(easytierHint)
+      if (!key || key === etDismissedKey) return
+      if (!$('easytierModal').classList.contains('hidden') && etModalKey === key) return
+      etModalKey = key
+      showEasytierModal(easytierHint)
+    }
+    function applyConfigData(data) {
+      const wasConnected = connected
+      connecting = !!data.connecting
+      guiMode = !!data.gui
+      usingEasytier = !!data.usingEasytier
+      easytierHint = data.easytier && data.easytier.ready ? data.easytier : null
+      if (typeof data.insecure === 'boolean') $('insecureTls').checked = data.insecure
+      connected = !!data.connected
+      if (connected && !wasConnected) {
+        setMainStatus(usingEasytier ? '已通过 EasyTier 直连服务器，不再经过 Cloudflare' : '已连接服务器', 'success')
+      }
+      if (usingEasytier) hideEasytierModal()
+      else maybeShowEasytierModal()
+      updateConnectButton()
+    }
     async function refreshConnectionState() {
       try {
         const res = await fetch('/api/config')
         const data = await res.json()
-        const wasConnected = connected
-        connected = !!data.connected
-        connecting = !!data.connecting
-        if (connected && !wasConnected) {
-          setMainStatus('已通过 EasyTier 连接服务器', 'success')
-        }
-        updateConnectButton()
+        applyConfigData(data)
       } catch (e) {}
     }
+    async function pollConfigLoop() {
+      await refreshConnectionState()
+      if (configPollTimer) clearTimeout(configPollTimer)
+      configPollTimer = setTimeout(pollConfigLoop, 1800)
+    }
+    $('etCancelBtn').addEventListener('click', () => {
+      etDismissedKey = etModalKey || hintKey(easytierHint)
+      hideEasytierModal()
+      setMainStatus('已继续使用当前服务器地址；之后可在「EasyTier 连接」里手动加入', 'warn')
+    })
+    $('etJoinBtn').addEventListener('click', async () => {
+      if (etJoinBusy) return
+      etJoinBusy = true
+      const btn = $('etJoinBtn')
+      btn.disabled = true
+      btn.textContent = '正在连接…'
+      setStatus($('etModalStatus'), '正在启动 EasyTier 并加入服务端网络…', '')
+      try {
+        const res = await fetch('/api/easytier/join', { method: 'POST' })
+        const data = await res.json()
+        if (!res.ok || !data.success) throw new Error(data.message || '启动 EasyTier 失败')
+        // 同一条提示在本轮连接里不再重复弹出；组网就绪后会自动切换地址
+        etDismissedKey = etModalKey || hintKey(easytierHint)
+        hideEasytierModal()
+        setMainStatus('正在加入 EasyTier 网络，就绪后会自动切换并连接服务器…')
+        refreshMesh()
+        refreshConnectionState()
+      } catch (err) {
+        setStatus($('etModalStatus'), err.message, 'error')
+      } finally {
+        etJoinBusy = false
+        btn.disabled = false
+        btn.textContent = '一键连接'
+      }
+    })
 
     // 状态文字、进度条、二维码等动态内容出现时同步窗口高度。
     if (window.ResizeObserver) {
@@ -679,16 +797,14 @@ const setupPageHTML = `<!DOCTYPE html>
             updateCookieState(data.cookieValid, data.userInfo && data.userInfo.name)
           }
         }
-        if (typeof data.insecure === 'boolean') $('insecureTls').checked = data.insecure
         if (data.port) $('portText').textContent = String(data.port)
-        connected = !!data.connected
-        connecting = !!data.connecting
+        applyConfigData(data)
         if (connected) setMainStatus('已连接服务器', 'success')
         else if (connecting) setMainStatus('正在连接…')
-        updateConnectButton()
         refreshMesh()
+        pollConfigLoop()
       })
-      .catch(() => { updateConnectButton() })
+      .catch(() => { updateConnectButton(); pollConfigLoop() })
   </script>
 </body>
 </html>`

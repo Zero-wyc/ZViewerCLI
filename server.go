@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/cors"
@@ -158,6 +159,17 @@ type Agent struct {
 	socket  *SocketClient
 	qrCache *QRSession
 	mesh    *MeshManager
+	// guiActive 只有 Windows Wails 窗口真正承载页面时才为 true：
+	// EasyTier 一键直连的弹窗只在 CLI 的 Windows GUI 界面显示，浏览器/无窗口模式不弹。
+	guiActive atomic.Bool
+	// EasyTier 服务端提示（见 easytier_hint.go）：含网络密钥，只在内存里。
+	easytierMu       sync.RWMutex
+	easytierHint     *EasytierHint
+	easytierJoinFail bool
+	// autoInsecure 记录是否因 EasyTier 自签 HTTPS 自动跳过证书校验，回退时恢复原值。
+	autoInsecureMu sync.Mutex
+	autoInsecure   bool
+	prevInsecure   bool
 	// backupUrlCache 缓存每个主 CDN URL 对应的候选 URL 列表（含 backup）。
 	// 当 /proxy 代理主 URL 失败时，可按顺序尝试候选列表中的其他 URL。
 	backupUrlCache   map[string][]string
@@ -221,7 +233,15 @@ func (a *Agent) setConfig(cfg *LocalConfig) {
 	if cfg != nil {
 		cfg.ResolveSource = normalizeResolveSource(cfg.ResolveSource)
 	}
+	prev := a.state.Config
 	a.state.SetConfig(cfg)
+	// 换了服务器就不能再沿用上一台服务器的 EasyTier 提示；切到本地转发地址时
+	// 保留提示，页面还要用其中的虚拟局域网访问地址做展示。
+	if prev == nil || cfg == nil || prev.ServerURL != cfg.ServerURL {
+		if cfg == nil || !isMeshLoopbackURL(cfg.ServerURL) {
+			a.setEasytierHint(nil)
+		}
+	}
 }
 
 func (a *Agent) doConnect() error {
@@ -272,6 +292,7 @@ func (a *Agent) doConnect() error {
 		return err
 	}
 	a.socket = client
+	client.onEasytierHint = a.handleEasytierHintEvent
 
 	// 断线后自动重连：仅非主动断开时触发
 	client.onDisconnect = func() {
@@ -390,6 +411,7 @@ func (a *Agent) setupServer() *http.ServeMux {
 	mux.HandleFunc("/api/qr/poll", a.handleQRPoll)
 	mux.HandleFunc("/api/connect", a.handleConnect)
 	mux.HandleFunc("/api/disconnect", a.handleDisconnect)
+	mux.HandleFunc("/api/easytier/join", a.handleEasytierJoin)
 	mux.HandleFunc("/api/bili-info", a.handleBiliInfo)
 	a.addMeshRoutes(mux)
 	mux.HandleFunc("/resolve", a.handleResolve)
@@ -403,14 +425,17 @@ func (a *Agent) handleConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		jsonResponse(w, http.StatusOK, map[string]any{
-			"success":     true,
-			"config":      a.state.Config,
-			"connected":   a.state.Connected,
-			"connecting":  a.state.Connecting,
-			"userInfo":    a.state.UserInfo,
-			"cookieValid": a.state.CookieValid,
-			"insecure":    allowInsecureTLS,
-			"port":        a.port,
+			"success":       true,
+			"config":        a.state.Config,
+			"connected":     a.state.Connected,
+			"connecting":    a.state.Connecting,
+			"userInfo":      a.state.UserInfo,
+			"cookieValid":   a.state.CookieValid,
+			"insecure":      allowInsecureTLS,
+			"port":          a.port,
+			"gui":           a.guiActive.Load(),
+			"usingEasytier": a.usingEasytier(),
+			"easytier":      a.publicEasytierHint(),
 		})
 	case http.MethodPost:
 		var body struct {
@@ -571,11 +596,18 @@ func (a *Agent) handleConnect(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"success": false, "message": "本地 Cookie 解析需要先登录 B站"})
 		return
 	}
+	// 再次手动连接时允许重新提示 EasyTier；若连的仍是本地转发端口则保留回退地址
+	fallback := ""
+	if prev := a.state.Config; prev != nil && isMeshLoopbackURL(strings.TrimSpace(body.ServerURL)) {
+		fallback = prev.FallbackServerURL
+	}
+	a.clearEasytierJoinFailure()
 	a.setConfig(&LocalConfig{
-		ServerURL:     strings.TrimSpace(body.ServerURL),
-		User:          strings.TrimSpace(body.User),
-		Cookie:        cookie,
-		ResolveSource: source,
+		ServerURL:         strings.TrimSpace(body.ServerURL),
+		FallbackServerURL: fallback,
+		User:              strings.TrimSpace(body.User),
+		Cookie:            cookie,
+		ResolveSource:     source,
 	})
 	_ = saveResolveSource(source)
 	// 连接信息落盘：重启后自动回填并自动连接（房主直链模式重启不再失联）。

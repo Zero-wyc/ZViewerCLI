@@ -13,9 +13,11 @@ type PersistedConfig struct {
 	// 房主直链模式下（无 Cookie）重启后什么都不会发生——不注册、不连接，
 	// 网页端看不到代理，表现为「房主直链不可用」。
 	ServerURL string `json:"serverUrl,omitempty"`
-	User      string `json:"user,omitempty"`
-	Cookie    string `json:"cookie"`
-	SavedAt   string `json:"savedAt"`
+	// FallbackServerURL 是 EasyTier 转发地址失效时回退的原服务器地址。
+	FallbackServerURL string `json:"fallbackServerUrl,omitempty"`
+	User              string `json:"user,omitempty"`
+	Cookie            string `json:"cookie"`
+	SavedAt           string `json:"savedAt"`
 	// ResolveSource 是解析来源偏好：host（房主直链，默认）或 local（本地 Cookie）。
 	// 空值表示旧版配置，读取时按 host 处理。
 	ResolveSource string `json:"resolveSource,omitempty"`
@@ -174,9 +176,10 @@ func saveConnectionConfig(cfg *LocalConfig) error {
 		prev = nil
 	}
 	persisted := &PersistedConfig{
-		ServerURL: strings.TrimSpace(cfg.ServerURL),
-		User:      strings.TrimSpace(cfg.User),
-		SavedAt:   nowISO(),
+		ServerURL:         strings.TrimSpace(cfg.ServerURL),
+		FallbackServerURL: strings.TrimSpace(cfg.FallbackServerURL),
+		User:              strings.TrimSpace(cfg.User),
+		SavedAt:           nowISO(),
 	}
 	if prev != nil {
 		// 保留磁盘上已有的登录态，避免连接配置覆盖 Cookie / 用户信息。

@@ -78,10 +78,14 @@ func main() {
 		if persisted.User != "" {
 			cfg.User = persisted.User
 		}
+		if persisted.FallbackServerURL != "" {
+			cfg.FallbackServerURL = persisted.FallbackServerURL
+		}
 	}
 
 	if serverURL != "" {
 		cfg.ServerURL = strings.TrimSpace(serverURL)
+		cfg.FallbackServerURL = ""
 	}
 	if user != "" {
 		cfg.User = strings.TrimSpace(user)
@@ -92,37 +96,7 @@ func main() {
 
 	agent := newAgent(port, cfg)
 	agent.mesh.SetOnReady(func(forwardPort int) {
-		scheme := "http"
-		if cur := agent.mesh.Snapshot().Config; cur != nil && cur.Scheme == "https" {
-			scheme = "https"
-		}
-		serverURL := fmt.Sprintf("%s://127.0.0.1:%d", scheme, forwardPort)
-		logf("EasyTier 组网已就绪，服务器地址切换为 %s", serverURL)
-		current := agent.state.Config
-		if current == nil {
-			current = &LocalConfig{ResolveSource: resolveSourceHost}
-		}
-		next := *current
-		next.ServerURL = serverURL
-		agent.setConfig(&next)
-		_ = saveConnectionConfig(&next)
-		go func() {
-			for i := 0; i < 15; i++ {
-				if !agent.mesh.Running() {
-					return
-				}
-				if agent.state.Connected {
-					return
-				}
-				if err := agent.doConnect(); err == nil {
-					logf("已通过 EasyTier 连接服务器")
-					return
-				} else {
-					logf("通过 EasyTier 连接服务器失败: %v", err)
-				}
-				time.Sleep(2 * time.Second)
-			}
-		}()
+		agent.handleMeshReady(forwardPort)
 	})
 
 	srv, err := agent.startHTTPServer()
@@ -166,8 +140,15 @@ func main() {
 	if cfg.ServerURL != "" && (cfg.Cookie != "" || normalizeResolveSource(cfg.ResolveSource) == resolveSourceHost) {
 		go func() {
 			time.Sleep(500 * time.Millisecond)
+			// 上次是通过 EasyTier 转发地址连的，但本次没能恢复组网时先回退原地址
+			agent.restoreFallbackBeforeAutoConnect()
 			if err := agent.doConnect(); err != nil {
 				logf("自动连接失败: %v", err)
+				// 组网自动恢复失败时，延迟再检查一次并回退，避免卡在失效的转发端口
+				go func() {
+					time.Sleep(12 * time.Second)
+					agent.recoverFromMeshOutage()
+				}()
 			}
 		}()
 	}

@@ -31,14 +31,16 @@ func SetAllowInsecureTLS(v bool) {
 
 // SocketClient 是一个最小化的 Socket.IO v4 客户端。
 type SocketClient struct {
-	conn           *websocket.Conn
-	writeMu        sync.Mutex
-	serverURL      string
-	user           string
-	proxyURL       string
-	resolveSource  string
-	state          *State
-	onDisconnect   func()
+	conn          *websocket.Conn
+	writeMu       sync.Mutex
+	serverURL     string
+	user          string
+	proxyURL      string
+	resolveSource string
+	state         *State
+	onDisconnect  func()
+	// onEasytierHint 在服务端下发/清除 EasyTier 连接提示时回调 Agent。
+	onEasytierHint func(*EasytierHint)
 	stopKeepAlive  chan struct{}
 	pingInterval   time.Duration
 	pingTimeout    time.Duration
@@ -199,9 +201,9 @@ func (c *SocketClient) Close() {
 // 服务器响应，反而可能被服务端判定为协议错误而关闭连接。
 //
 // 因此本函数不主动发 ping，只做两件事：
-// 1. 监控 lastActivityAt，若超过 pingInterval+pingTimeout 未收到任何消息，
-//    说明连接已半死，强制关闭以触发重连。
-// 2. 定期（取 pingInterval/2）尝试一次无数据写超时探测，提前发现 write 阻塞。
+//  1. 监控 lastActivityAt，若超过 pingInterval+pingTimeout 未收到任何消息，
+//     说明连接已半死，强制关闭以触发重连。
+//  2. 定期（取 pingInterval/2）尝试一次无数据写超时探测，提前发现 write 阻塞。
 func (c *SocketClient) keepAlive() {
 	checkInterval := c.pingInterval / 2
 	if checkInterval < 10*time.Second {
@@ -330,6 +332,12 @@ func (c *SocketClient) handleEvent(event string, data json.RawMessage) {
 
 	switch event {
 	// ── CLI 自身 ──────────────────────────────────────────
+	case "easytier-hint":
+		// 服务端同时开启 Cloudflare 与 EasyTier 时下发；ready=false 表示清掉旧提示。
+		if c.onEasytierHint != nil {
+			c.onEasytierHint(parseEasytierHint(data))
+		}
+		return
 	case "cli-registered":
 		logf("[CLI] 已注册到服务器（全局，所有房间可用）")
 		return

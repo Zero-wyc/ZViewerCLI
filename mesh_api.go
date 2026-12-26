@@ -2,9 +2,7 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"strings"
 	"time"
 )
 
@@ -87,13 +85,8 @@ func (a *Agent) handleMeshStop(w http.ResponseWriter, r *http.Request) {
 	}
 	forwardPort := a.mesh.Snapshot().ForwardPort
 	status := a.mesh.Stop()
-	if forwardPort > 0 && a.state.Config != nil {
-		// 如果当前连接指向的是本地转发端口，停止组网时一并断开，避免留下死连接。
-		target := fmt.Sprintf("127.0.0.1:%d", forwardPort)
-		if strings.Contains(a.state.Config.ServerURL, target) {
-			a.disconnect()
-		}
-	}
+	// 当前连接若走的是本地转发端口，停止组网后切回原地址，不留下死连接。
+	a.handleMeshStopped(forwardPort)
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "status": status})
 }
 
@@ -111,6 +104,7 @@ func (a *Agent) meshAutoStart() {
 		time.Sleep(600 * time.Millisecond)
 		if _, err := a.mesh.Start(*cfg); err != nil {
 			logf("[mesh] 自动入网失败: %v", err)
+			a.recoverFromMeshOutage()
 		}
 	}()
 }

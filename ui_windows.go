@@ -73,6 +73,8 @@ func runWindowsGUI(agent *Agent, handler http.Handler) bool {
 		}()
 	}, func() {})
 
+	// 只有 Wails 窗口真正承载页面时才标记 GUI 模式：EasyTier 一键直连弹窗只在这里显示
+	agent.setGUIMode(true)
 	err := wails.Run(&options.App{
 		Title:     "ZViewer CLI",
 		Width:     460,
@@ -103,6 +105,7 @@ func runWindowsGUI(agent *Agent, handler http.Handler) bool {
 		},
 	})
 	if err != nil {
+		agent.setGUIMode(false)
 		// 窗口起不来（例如系统缺少 WebView2）：退回浏览器模式，不让本地代理失效。
 		logf("图形窗口启动失败，已退回浏览器模式: %v", err)
 		systray.Quit()

@@ -12,6 +12,9 @@ type LocalConfig struct {
 	// ResolveSource 是解析来源："host"（房主直链，默认）或 "local"（本地 Cookie）。
 	// host 模式不需要登录 B站，Cookie 可留空。
 	ResolveSource string `json:"resolveSource"`
+	// FallbackServerURL 是从原服务器切到 EasyTier 转发地址前记下的地址。
+	// 组网停止、启动失败或直连超时后用它回退，避免 CLI 卡在失效的本地端口上。
+	FallbackServerURL string `json:"fallbackServerUrl,omitempty"`
 }
 
 // State 代理状态，用于服务端读取。

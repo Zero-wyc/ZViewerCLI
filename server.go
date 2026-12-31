@@ -700,16 +700,26 @@ func (a *Agent) handleResolve(w http.ResponseWriter, r *http.Request) {
 	epIdRaw := q.Get("epId")
 	cidRaw := q.Get("cid")
 	qnRaw := q.Get("qn")
+	pageRaw := q.Get("page")
 	preferMp4 := q.Get("preferMp4") == "true"
 	forceDash := q.Get("forceDash") == "true"
-	// bvid（UGC）或 epId（PGC 番剧）二选一；UGC 路径仍需 cid
+	// bvid（UGC）或 epId（PGC 番剧）二选一；UGC 路径需要 cid 或 page 定位分 P
 	if bvid == "" && epIdRaw == "" {
 		http.Error(w, `{"error":"缺少 bvid 或 epId"}`, http.StatusBadRequest)
 		return
 	}
-	if bvid != "" && cidRaw == "" {
+	if bvid != "" && cidRaw == "" && pageRaw == "" {
 		http.Error(w, `{"error":"缺少 bvid 或 cid"}`, http.StatusBadRequest)
 		return
+	}
+	page := 0
+	if pageRaw != "" {
+		parsed, err := strconv.Atoi(pageRaw)
+		if err != nil || parsed <= 0 {
+			http.Error(w, `{"error":"page 格式错误"}`, http.StatusBadRequest)
+			return
+		}
+		page = parsed
 	}
 	cookie := a.resolveCookie(r)
 	if cookie == "" {
@@ -750,7 +760,7 @@ func (a *Agent) handleResolve(w http.ResponseWriter, r *http.Request) {
 		targetUrl = fmt.Sprintf("https://www.bilibili.com/video/%s", bvid)
 	}
 
-	logf("[resolve] 收到解析请求 bvid=%s epId=%s cid=%d qn=%d preferMp4=%v forceDash=%v", bvid, epIdRaw, cid, qn, preferMp4, forceDash)
+	logf("[resolve] 收到解析请求 bvid=%s epId=%s cid=%d page=%d qn=%d preferMp4=%v forceDash=%v", bvid, epIdRaw, cid, page, qn, preferMp4, forceDash)
 
 	// 默认做本地 CDN 探测：CLI 与浏览器在同一台机器，只有本地探测才代表
 	// 用户网络；服务器侧探测的是机房出口，结论经常相反。
@@ -766,6 +776,7 @@ func (a *Agent) handleResolve(w http.ResponseWriter, r *http.Request) {
 		PreferMp4:    preferMp4,
 		ForceDash:    forceDash,
 		Cid:          cid,
+		Page:         page,
 		SkipCdnCheck: skipCdnCheck,
 	})
 	if err != nil {

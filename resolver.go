@@ -1103,6 +1103,49 @@ func fetchVideoInfo(bvid, cookie string) (*BilibiliVideoInfo, error) {
 	return info, nil
 }
 
+// selectUgcTarget 按 cid / page 定位 UGC 目标分 P。
+// cid 命中分 P 时优先用它；cid 缺失或不在分 P 列表中（例如切 P 后残留的旧 cid）
+// 时退回 page 指定分 P，避免用错 cid 导致时长与内容落在第 1 P。
+func selectUgcTarget(info *BilibiliVideoInfo, cid int64, page int) (int64, int) {
+	effectiveCid := info.Cid
+	currentPage := 1
+	if len(info.Pages) == 0 {
+		if cid != 0 {
+			effectiveCid = cid
+		}
+		return effectiveCid, currentPage
+	}
+	for _, p := range info.Pages {
+		if p.Cid == info.Cid {
+			currentPage = p.Page
+			break
+		}
+	}
+	if cid != 0 {
+		for _, p := range info.Pages {
+			if p.Cid == cid {
+				return cid, p.Page
+			}
+		}
+	}
+	if page > 0 {
+		idx := page - 1
+		if idx >= len(info.Pages) {
+			idx = len(info.Pages) - 1
+		}
+		if idx < 0 {
+			idx = 0
+		}
+		if info.Pages[idx].Cid != 0 {
+			return info.Pages[idx].Cid, info.Pages[idx].Page
+		}
+	}
+	if cid != 0 {
+		effectiveCid = cid
+	}
+	return effectiveCid, currentPage
+}
+
 // getCurrentPageDuration 使用 page-specific duration。
 func getCurrentPageDuration(info *BilibiliVideoInfo, cid int64) int {
 	if len(info.Pages) > 0 {
@@ -1200,36 +1243,8 @@ func ResolveBilibiliVideo(opts ResolveOptions) (*ResolveResult, error) {
 		isVip = false
 	}
 
-	// 确定当前播放分集：优先使用传入的 cid，其次使用 page 参数，最后使用默认 cid
-	effectiveCid := info.Cid
-	currentPage := 1
-	if opts.Cid != 0 {
-		effectiveCid = opts.Cid
-		if len(info.Pages) > 0 {
-			for _, p := range info.Pages {
-				if p.Cid == opts.Cid {
-					currentPage = p.Page
-					break
-				}
-			}
-		}
-	} else if opts.Page > 0 && len(info.Pages) > 0 {
-		idx := opts.Page - 1
-		if idx >= len(info.Pages) {
-			idx = len(info.Pages) - 1
-		}
-		if info.Pages[idx].Cid != 0 {
-			effectiveCid = info.Pages[idx].Cid
-			currentPage = info.Pages[idx].Page
-		}
-	} else if len(info.Pages) > 0 {
-		for _, p := range info.Pages {
-			if p.Cid == info.Cid {
-				currentPage = p.Page
-				break
-			}
-		}
-	}
+	// 确定当前播放分集：cid 命中优先，其次 page 指定分 P，最后默认 cid
+	effectiveCid, currentPage := selectUgcTarget(info, opts.Cid, opts.Page)
 
 	var pagesInfo []ResolvePageInfo
 	if len(info.Pages) > 0 {

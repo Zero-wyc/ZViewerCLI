@@ -674,7 +674,8 @@ const setupPageHTML = `<!DOCTYPE html>
         if (scheme === 'https') $('insecureTls').checked = true
         if (!meshAutoConnected) {
           meshAutoConnected = true
-          setMainStatus('EasyTier 已就绪，正在连接服务器…')
+          // 页面加载晚于自动连接时 connected 已为 true，不能用「正在连接服务器…」覆盖真实状态
+          if (!connected) setMainStatus('EasyTier 已就绪，正在连接服务器…')
         }
         refreshConnectionState()
       }
@@ -727,6 +728,7 @@ const setupPageHTML = `<!DOCTYPE html>
     }
     function applyConfigData(data) {
       const wasConnected = connected
+      const wasUsingEasytier = usingEasytier
       connecting = !!data.connecting
       guiMode = !!data.gui
       usingEasytier = !!data.usingEasytier
@@ -736,7 +738,8 @@ const setupPageHTML = `<!DOCTYPE html>
         insecureDirty = false
       }
       connected = !!data.connected
-      if (connected && !wasConnected) {
+      // 线路切换到 EasyTier 时即使连接状态一直是 true，也要刷新提示文案
+      if (connected && (!wasConnected || (usingEasytier && !wasUsingEasytier))) {
         setMainStatus(usingEasytier ? '已通过 EasyTier 直连服务器，不再经过 Cloudflare' : '已连接服务器', 'success')
       }
       if (usingEasytier) hideEasytierModal()
@@ -809,7 +812,7 @@ const setupPageHTML = `<!DOCTYPE html>
         }
         if (data.port) $('portText').textContent = String(data.port)
         applyConfigData(data)
-        if (connected) setMainStatus('已连接服务器', 'success')
+        if (connected) setMainStatus(usingEasytier ? '已通过 EasyTier 直连服务器，不再经过 Cloudflare' : '已连接服务器', 'success')
         else if (connecting) setMainStatus('正在连接…')
         refreshMesh()
         pollConfigLoop()

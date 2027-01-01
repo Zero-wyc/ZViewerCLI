@@ -3,8 +3,8 @@ package main
 // setupPageHTML 是 CLI 的配置界面：Windows 走 Wails 窗口，其他平台与
 // headless 模式由本地 HTTP 服务直接提供同一份页面。
 //
-// 界面保持极简：主界面只有服务器地址、连接、EasyTier 连接与高级设置入口；
-// 高级设置收纳 Cookie、扫码登录、解析来源、证书校验等低频选项；
+// 界面保持极简：主界面只有服务器地址、证书校验、连接、EasyTier 连接与高级设置入口；
+// 高级设置收纳 Cookie、扫码登录、解析来源等低频选项；
 // 视频预览已移除，页面不再依赖任何外部 CDN 脚本。
 const setupPageHTML = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -221,6 +221,10 @@ const setupPageHTML = `<!DOCTYPE html>
           <label class="label" for="server">服务器地址</label>
           <input type="text" id="server" class="input" placeholder="http://localhost:3333" autocomplete="off" spellcheck="false" />
         </div>
+        <label class="check">
+          <input type="checkbox" id="insecureTls" />
+          <span>无需证书校验（服务器为自签名 / 无效 HTTPS 证书时勾选）</span>
+        </label>
         <button class="btn primary" id="connectBtn" type="button">连接</button>
         <div class="status hidden" id="mainStatus"></div>
       </div>
@@ -262,12 +266,8 @@ const setupPageHTML = `<!DOCTYPE html>
         </label>
       </div>
       <div class="card">
-        <label class="check">
-          <input type="checkbox" id="insecureTls" />
-          <span>无需证书校验（服务器为自签名 / 无效 HTTPS 证书时勾选）</span>
-        </label>
         <div class="kv"><span>本地服务端口</span><b id="portText">9333</b></div>
-        <div class="hint">端口由启动参数 -port 指定。修改 Cookie、解析来源和证书校验后，返回主界面重新连接即可生效。</div>
+        <div class="hint">端口由启动参数 -port 指定。修改 Cookie、解析来源后，返回主界面重新连接即可生效。</div>
       </div>
       <div class="foot"><button class="link" id="backFromAdvanced" type="button">‹ 返回</button></div>
     </div>
@@ -339,6 +339,8 @@ const setupPageHTML = `<!DOCTYPE html>
     const views = { main: $('viewMain'), advanced: $('viewAdvanced'), mesh: $('viewMesh') }
     let userParam = params.get('user') || ''
     let connected = false, connecting = false
+    // 用户手动改过证书校验后，配置轮询不能立刻把它改回旧值，等连接成功/服务端值一致再对齐
+    let insecureDirty = false
     let meshState = { state: 'stopped', forwardPort: 0, available: false }
     let meshAutoConnected = false
     let qrTimer = null, currentQrKey = null
@@ -508,6 +510,7 @@ const setupPageHTML = `<!DOCTYPE html>
         const data = await res.json()
         if (!res.ok || !data.success) throw new Error(data.message || '连接失败')
         connected = true
+        insecureDirty = false
         setMainStatus('已连接，在任意房间开启「CLI 高画质代理」即可使用', 'success')
         return true
       } catch (err) {
@@ -535,6 +538,10 @@ const setupPageHTML = `<!DOCTYPE html>
     $('connectBtn').addEventListener('click', async () => {
       if (connected) await disconnectNow()
       else await connectNow()
+    })
+    $('insecureTls').addEventListener('change', () => {
+      insecureDirty = true
+      if (connected) setMainStatus('证书校验设置已修改，断开后重新连接即可生效', 'warn')
     })
     $('openAdvanced').addEventListener('click', () => show('advanced'))
     $('backFromAdvanced').addEventListener('click', () => show('main'))
@@ -724,7 +731,10 @@ const setupPageHTML = `<!DOCTYPE html>
       guiMode = !!data.gui
       usingEasytier = !!data.usingEasytier
       easytierHint = data.easytier && data.easytier.ready ? data.easytier : null
-      if (typeof data.insecure === 'boolean') $('insecureTls').checked = data.insecure
+      if (typeof data.insecure === 'boolean' && (!insecureDirty || data.insecure === $('insecureTls').checked)) {
+        $('insecureTls').checked = data.insecure
+        insecureDirty = false
+      }
       connected = !!data.connected
       if (connected && !wasConnected) {
         setMainStatus(usingEasytier ? '已通过 EasyTier 直连服务器，不再经过 Cloudflare' : '已连接服务器', 'success')
